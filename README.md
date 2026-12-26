@@ -47,3 +47,7 @@ SEU_TEST_ROOT="$PWD" npm --prefix plugins/obsidian test
 ```
 
 The tests use synthetic profiles and fixtures. They do not require a model key. Report issues without sharing personal data, keys, logs or private vault content. AI tools assisted development.
+
+## License
+
+[MIT License](LICENSE) © 2026 SEU Pulse contributors.

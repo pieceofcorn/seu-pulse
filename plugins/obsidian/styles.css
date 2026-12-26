@@ -1,0 +1,254 @@
+.seup {
+  overflow: auto;
+  container-type: inline-size;
+}
+.seup .sp-body {
+  max-width: 960px;
+  margin: auto;
+  padding: 28px clamp(12px, 4cqw, 44px) 64px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.seup .sp-brand {
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  color: var(--text-accent);
+}
+.seup h1 {
+  font-size: 1.75em;
+  margin: 4px 0 22px;
+}
+.seup h3 {
+  font-size: 1em;
+  margin: 18px 0 6px;
+}
+.seup small {
+  color: var(--text-muted);
+}
+.seup .sp-bar,
+.seup .sp-task,
+.seup .sp-compose,
+.seup .sp-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+}
+.seup .sp-bar {
+  flex-wrap: wrap;
+}
+.seup .sp-right,
+.seup .sp-bar a,
+.seup .sp-result button {
+  margin-left: auto;
+}
+.seup summary {
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 1.6;
+}
+.seup summary small {
+  display: block;
+  font-weight: 400;
+  margin: 4px 0 0 1.2em;
+}
+.seup details {
+  padding: 10px 0;
+  border-top: 1px solid var(--background-modifier-border);
+}
+.seup .sp-card {
+  padding: 16px 18px;
+  margin: 10px 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  background: var(--background-primary);
+}
+.seup .sp-card[open] {
+  border-color: var(--interactive-accent);
+}
+.seup .sp-card details {
+  margin-top: 14px;
+  font-size: 0.95em;
+}
+.seup p {
+  margin: 0.6em 0;
+  line-height: 1.85;
+  white-space: pre-line;
+}
+.seup .sp-gap,
+.seup .sp-time {
+  padding: 6px 12px;
+  font-size: 0.92em;
+  background: var(--background-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.seup .sp-gap {
+  border-left: 3px solid var(--color-orange);
+  color: var(--text-muted);
+}
+.seup .sp-task {
+  border-bottom: 1px solid var(--background-modifier-border);
+  padding: 8px 0;
+}
+.seup .sp-task button,
+.seup .sp-day button {
+  white-space: normal;
+  height: auto;
+  text-align: left;
+  justify-content: start;
+  line-height: 1.5;
+  box-shadow: none;
+  background: transparent;
+  padding: 5px;
+  overflow-wrap: anywhere;
+}
+.seup .sp-task button {
+  flex: 1;
+  font-size: 1em;
+}
+.seup .sp-task button:hover,
+.seup .sp-day button:hover {
+  background: var(--background-modifier-hover);
+}
+.seup .sp-done {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+.seup .sp-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(85px, 1fr));
+  overflow: auto;
+  gap: 1px;
+  background: var(--background-modifier-border);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+}
+.seup .sp-grid strong,
+.seup .sp-day {
+  background: var(--background-primary);
+  padding: 6px;
+}
+.seup .sp-grid strong {
+  text-align: center;
+  font-size: 0.85em;
+}
+.seup .sp-day {
+  min-height: 94px;
+}
+.seup .sp-muted {
+  background: var(--background-secondary);
+}
+.seup .sp-today {
+  box-shadow: inset 0 0 0 2px var(--interactive-accent);
+}
+.seup .sp-day button {
+  display: block;
+  width: 100%;
+  color: var(--text-accent);
+  background: var(--background-modifier-hover);
+  font-size: 0.8em;
+  margin-top: 4px;
+}
+.seup .sp-chat {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 10px;
+}
+.seup .sp-history {
+  flex: 1;
+  overflow: auto;
+  padding: 0 8px;
+}
+.seup .sp-msg {
+  width: fit-content;
+  max-width: 90%;
+  padding: 14px 18px;
+  white-space: pre-wrap;
+  border-radius: 16px 16px 16px 3px;
+  background: var(--background-secondary);
+  margin: 14px 0;
+}
+.seup .sp-me {
+  margin-left: auto;
+  border-radius: 16px 16px 3px 16px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+.seup .sp-msg button {
+  margin-top: 8px;
+  flex-shrink: 0;
+}
+.seup .sp-compose textarea {
+  flex: 1;
+  min-height: 70px;
+  resize: vertical;
+  min-width: 0;
+}
+@container (max-width:480px) {
+  .seup .sp-task,
+  .seup .sp-result {
+    flex-wrap: wrap;
+  }
+  .seup .sp-task input[type="date"] {
+    margin-left: auto;
+  }
+  .seup .sp-task button {
+    min-width: 60%;
+  }
+}
+.seup .sp-top {
+  margin: 0 0 12px;
+}
+.seup .sp-top small {
+  margin-right: auto;
+}
+.seup .sp-top button {
+  box-shadow: none;
+  color: var(--text-accent);
+  font-size: 0.88em;
+}
+.sp-scope-list {
+  max-height: 32vh;
+  overflow: auto;
+  border-block: 1px solid var(--background-modifier-border);
+  padding-right: 8px;
+}
+.sp-scope-list .setting-item-description {
+  overflow-wrap: anywhere;
+}
+.sp-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block: 12px;
+}
+.sp-scope-bar button.mod-cta {
+  margin-left: auto;
+}
+.sp-scope-list + details {
+  margin-block: 14px;
+}
+.sp-scope-list + details input {
+  display: block;
+  width: 100%;
+  margin-bottom: 8px;
+}
+.sp-scope-list + details textarea {
+  width: 100%;
+  min-height: 90px;
+}
+.seup .sp-msg input[type="text"] {
+  width: 100%;
+  margin-block: 6px;
+}
+.seup .sp-history .sp-msg,
+.seup .sp-history .sp-msg :is(div, span, strong, h3, p, small, a) {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+.seup .sp-history .sp-msg a {
+  cursor: pointer;
+}

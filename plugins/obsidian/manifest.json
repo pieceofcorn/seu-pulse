@@ -1,0 +1,9 @@
+{
+  "id": "seu-pulse",
+  "name": "SEU Pulse",
+  "version": "2.1.0",
+  "minAppVersion": "1.11.4",
+  "description": "Find Southeast University notices, explore campus policies and manage tasks with optional DeepSeek assistance.",
+  "author": "SEU Pulse",
+  "isDesktopOnly": true
+}

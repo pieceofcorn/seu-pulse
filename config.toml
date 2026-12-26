@@ -1,0 +1,89 @@
+[app]
+database = "data/runtime/seu-pulse.db"
+
+[[sources]]
+id = "jwc-international"
+name = "教务处国际交流"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/gjjl/list.psp"
+enabled = true
+category = "国际交流"
+list_container_class = "news-list-wrap"
+timeout = 15
+retries = 1
+interval_seconds = 1800
+request_interval_seconds = 1
+max_items = 20
+content_classes = ["wp_articlecontent", "Article_Content"]
+
+[[sources]]
+id = "graduate-notices"
+name = "研究生院全部公告"
+collector = "webplus"
+url = "https://seugs.seu.edu.cn/26671/list.htm"
+enabled = true
+category = "研究生院通知"
+timeout = 6
+retries = 0
+interval_seconds = 1800
+request_interval_seconds = 1
+
+[[sources]]
+id = "jwc-sjjx"
+name = "教务处 · 实践教学"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/sjjx/list.htm"
+category = "实践教学"
+list_container_class = "news-list-wrap"
+timeout = 6
+retries = 0
+
+[[sources]]
+id = "jwc-cbxx"
+name = "教务处 · 文化素质教育"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/cbxx/list.htm"
+category = "文化素质教育"
+list_container_class = "news-list-wrap"
+timeout = 6
+retries = 0
+
+[[sources]]
+id = "jwc-xyzd"
+name = "教务处 · 学业指导"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/xyzd/28608/list.htm"
+category = "学业指导"
+list_container_class = "col_news_list"
+timeout = 6
+retries = 0
+
+[[sources]]
+id = "jwc-xjgl"
+name = "教务处 · 学籍管理"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/xjgl/list.htm"
+category = "学籍管理"
+list_container_class = "news-list-wrap"
+timeout = 6
+retries = 0
+
+[[sources]]
+id = "jwc-jwxx"
+name = "教务处 · 教务信息"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/jwxx/list.htm"
+category = "教务信息"
+list_container_class = "news-list-wrap"
+timeout = 6
+retries = 0
+
+[[sources]]
+id = "jwc-lcsdjt"
+name = "教务处 · 六朝松大师讲堂"
+collector = "webplus"
+url = "https://jwc.seu.edu.cn/lcsdjt/list.htm"
+category = "六朝松大师讲堂"
+list_container_class = "news-list-wrap"
+timeout = 6
+retries = 0

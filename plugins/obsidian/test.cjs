@@ -15,6 +15,9 @@ Module._load = function (id, ...args) {
 };
 const {
   default: Pulse,
+  backendCommand,
+  portableRoot,
+  suggestedRoot,
   pageLinks,
   outputTitle,
   noteMarkdown,
@@ -338,4 +341,266 @@ test("approved page extraction and isolated Markdown output", async () => {
   assert.match(note, /## 来源/);
   assert.doesNotMatch(note, /!\[\[|<script>|\]\(file/);
   assert.doesNotMatch(outputTitle("../../other"), /[/\\]/);
+});
+test("native Windows, WSL and POSIX path selection", () => {
+  const args = ["-X", "utf8", "-m", "seu_pulse.desktop"];
+  const cwd = "E:\\东大 资料\\seu-pulse";
+  assert.deepEqual(backendCommand(cwd, "Ubuntu", "win32"), {
+    cwd,
+    command: cwd + "\\.venv\\Scripts\\python.exe",
+    args,
+  });
+  assert.equal(
+    backendCommand("E:/东大 资料/seu-pulse", "Ubuntu", "win32").command,
+    cwd + "\\.venv\\Scripts\\python.exe",
+  );
+  const path = "/home/user/my project",
+    python = path + "/.venv/bin/python";
+  assert.deepEqual(backendCommand(path, "Ubuntu", "win32"), {
+    command: "wsl.exe",
+    args: ["-d", "Ubuntu", "--cd", path, "--exec", python, ...args],
+    cwd: undefined,
+  });
+  assert.deepEqual(backendCommand(path, "", "linux"), {
+    cwd: path,
+    command: python,
+    args,
+  });
+  for (const bad of [
+    "",
+    "relative",
+    "E:relative",
+    "//host/share",
+    "\\\\server\\path",
+  ])
+    assert.throws(() => backendCommand(bad, "Ubuntu", "win32"));
+});
+test("Windows drive path rejects relative paths without spawning", async () => {
+  const p = new Pulse();
+  p.settings = { ...p.settings, root: "E:relative" };
+  await assert.rejects(p.call("feed"), /绝对路径/);
+  assert.equal(p.children.size, 0);
+});
+
+test("offline health check uses draft path and no secret", {
+  skip: !process.env.SEU_TEST_ROOT,
+}, async () => {
+  const p = new Pulse();
+  p.app = { secretStorage: { getSecret() { assert.fail("secret access"); } } };
+  const result = await p.checkBackend(process.env.SEU_TEST_ROOT, "Ubuntu");
+  assert.match(result, /Python 3\./);
+  assert.equal(p.settings.root, "");
+  assert.equal(p.children.size, 0);
+});
+
+test("portable root accepts a quoted folder or marker", () => {
+  assert.equal(portableRoot('"D:\\东大 资料\\seu-pulse.json"'), "D:\\东大 资料");
+  assert.equal(portableRoot('"D:\\东大 资料"'), "D:\\东大 资料");
+});
+
+test("portable backend validates the marker and never takes commands from it",
+  { skip: process.platform !== "win32" }, async (t) => {
+    const fs = require("node:fs"), path = require("node:path");
+    const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "东大 连接 "));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const dir = path.join(home, "Downloads", "SEU-Pulse-lite");
+    const marker = path.join(dir, "seu-pulse.json");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(marker, "{}");
+    assert.equal(suggestedRoot(home), dir);
+    assert.throws(() => backendCommand(dir, ""), /不兼容/);
+    fs.writeFileSync(marker, JSON.stringify({protocol:1,edition:"lite",command:"ignore-me"}));
+    const p = new Pulse();
+    p.saveData = () => assert.fail("must not persist incomplete runtime");
+    await assert.rejects(p.connect(dir, ""), /不完整/);
+    assert.equal(p.settings.root, "");
+    assert.equal(p.connecting, false);
+    for (const name of ["runtime/python.exe","runtime/python311._pth",
+                        "runtime/app/seu_pulse/desktop.py","config.toml"]) {
+      const file = path.join(dir, name);
+      fs.mkdirSync(path.dirname(file), {recursive:true});
+      fs.writeFileSync(file, "");
+    }
+    const cmd = backendCommand(dir, "");
+    assert.equal(cmd.command, path.join(dir, "runtime", "python.exe"));
+    assert.deepEqual(cmd.args, ["-I", "-B", "-X", "utf8", "-m", "seu_pulse.desktop"]);
+  });
+
+test("portable connection checks health before saving and syncing",
+  {skip: !process.env.SEU_PORTABLE_TEST}, async () => {
+    const p = new Pulse(), events = [];
+    const root = process.env.SEU_PORTABLE_TEST;
+    const real = p.checkBackend.bind(p);
+    p.checkBackend = async (...args) => {
+      const status = await real(...args);
+      events.push("health");
+      return status;
+    };
+    p.saveData = async data => { assert.equal(data.root, root); events.push("save"); };
+    p.repaint = async () => events.push("paint");
+    p.sync = async () => events.push("sync");
+    await p.connect(root, "");
+    assert.deepEqual(events, ["health","save","paint","sync"]);
+    assert.equal(p.settings.root, root);
+    assert.equal(p.children.size, 0);
+  });
+
+test("Windows setup screen waits for a click and explains missing directory",
+  { skip: process.platform !== "win32" }, async () => {
+    let inbox, input, feedback, connect;
+    const p = new Pulse();
+    p.app = {workspace:{on(){}, onLayoutReady(){}}};
+    p.loadData = async () => ({});
+    p.registerView = (type, cb) => { if (type === "seu-pulse") inbox = cb({}); };
+    for (const name of ["addCommand","addRibbonIcon","registerEvent","addSettingTab"])
+      p[name] = () => {};
+    await p.onload();
+    inbox.contentEl = {querySelector: () => null};
+    const el = {
+      createDiv: () => el,
+      createEl(tag, opts) {
+        const item = {setAttribute(){}, setText(t){this.text=t;}};
+        if (tag === "input") input = item;
+        if (tag === "button") connect = item;
+        if (opts?.attr?.role === "status") feedback=item;
+        return item;
+      },
+    };
+    inbox.frame = () => el;
+    await inbox.refresh();
+    assert.equal(p.children.size, 0);
+    input.value = "";
+    await connect.onclick();
+    assert.match(feedback.text,/完整路径/);
+    assert.equal(p.children.size, 0);
+  });
+
+test("suggest nested Explorer extraction only for an unambiguous package",
+  { skip: process.platform !== "win32" }, (t) => {
+    const fs = require("node:fs"), path = require("node:path");
+    const home = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "SEU 下载 "));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    for (const variant of ["full", "lite"]) {
+      const name = "SEU-Pulse-" + variant;
+      const dir = path.join(home, "Downloads", name + "-win-x64-preview", name);
+      fs.mkdirSync(dir, {recursive:true});
+      fs.writeFileSync(path.join(dir, "seu-pulse.json"), "{}");
+      assert.equal(suggestedRoot(home), variant === "full" ? dir : "");
+    }
+  });
+
+test("portable upgrade preserves data across reconnect and rejects a second import",
+  {skip: !process.env.SEU_MIGRATION_TEST}, async t => {
+    const fs = require("node:fs"), path = require("node:path");
+    const temp = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "升级 验证 "));
+    const old = process.env.LOCALAPPDATA;
+    process.env.LOCALAPPDATA = temp;
+    t.after(() => {
+      if (old === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = old;
+      fs.rmSync(temp, {recursive:true, force:true});
+    });
+    const root = process.env.SEU_MIGRATION_TEST;
+    assert.equal(backendCommand(root, "").storage, true);
+    const p = new Pulse();
+    let saved;
+    p.saveData = async data => { saved = data; };
+    p.repaint = p.sync = async () => {};
+    await assert.rejects(p.connect(root, "", path.join(temp, "missing")));
+    assert.equal(saved, undefined);
+    await p.connect(root, "", process.env.SEU_TEST_ROOT);
+    const key = saved.storageKey;
+    assert.match(key, /^[a-f0-9]{32}$/);
+    const db = path.join(temp, "SEU-Pulse", key, "data/runtime/seu-pulse.db");
+    assert.ok(fs.existsSync(db));
+    await p.connect(root, "");
+    assert.equal(saved.storageKey, key);
+    await assert.rejects(p.connect(root, "", process.env.SEU_TEST_ROOT), /首次/);
+    assert.equal(p.children.size, 0);
+  });
+
+test("sent questions keep exact multiline text and a separate copy control", async () => {
+  const p = new Pulse();
+  let chat, question, copied, copy;
+  p.app = {workspace:{on(){}, onLayoutReady(){}}};
+  p.loadData = async () => ({});
+  p.registerView = (type, make) => { if (type === "seu-pulse-chat") chat = make({}); };
+  for (const k of ["addCommand","addRibbonIcon","registerEvent","addSettingTab"]) p[k] = () => {};
+  await p.onload();
+  chat.history = {
+    querySelector: () => null,
+    createDiv({cls}) {
+      assert.equal(cls, "sp-msg sp-me");
+      return {
+        createDiv({text}) { question = text; },
+        createEl(tag, opts) { assert.equal(opts.text, "复制问题"); return copy = {}; },
+      };
+    },
+  };
+  const old = Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  try {
+    Object.defineProperty(globalThis,"navigator",{configurable:true,
+      value:{clipboard:{writeText:async text => { copied = text; }}}});
+    chat.bubble("2026年暑期\n校内截止？", true);
+    assert.equal(copy.className, "sp-copy");
+    await copy.onclick();
+    assert.equal(copied, "2026年暑期\n校内截止？");
+    assert.equal(copied, question);
+  } finally {
+    if (old) Object.defineProperty(globalThis,"navigator",old);
+    else delete globalThis.navigator;
+  }
+});
+
+test("assistant tables preserve multiline cells, citations and surrounding prose", () => {
+  function element(tag, opts) {
+    return {
+      tag, children: [], text: opts?.text, cls: opts?.cls,
+      empty() { this.children = []; },
+      setAttribute() {},
+      createDiv(o) { return this.createEl("div", o); },
+      createEl(type, o) {
+        const child = element(type, o);
+        this.children.push(child);
+        return child;
+      },
+      appendText(text) { this.children.push({tag:"text", text}); }
+    };
+  }
+  const host = element("div");
+  const {displayAnswer} = require("./main.js");
+  displayAnswer(host, [
+    "暑期项目", "| 项目 | 时间 | 校内报名截止 | 关键条件 |", "|---|:---:|---:|---|",
+    "| 牛津 | 7 月 | **2027-03-05** | 语言\\|法律<br>条件 [2] |",
+    "| UBC | 4 周 | **2027-02-22** | <img src=x> [3] |",
+    "后续说明", "名称 | 截止", "---|---", "第二张表 | 未核实"
+  ].join("\r\n"));
+  const [intro, box, tail, second] = host.children;
+  assert.equal(box.cls, "sp-table-wrap");
+  assert.equal(box.children[0].tag, "table");
+  const [head, body] = box.children[0].children;
+  assert.equal(head.children[0].children.length, 4);
+  assert.equal(body.children.length, 2);
+  const cells = body.children[0].children;
+  assert.equal(cells[2].cls, "sp-end");
+  assert.equal(cells[2].children[0].tag, "strong");
+  assert.equal(cells[2].children[0].text, "2027-03-05");
+  assert.equal(cells[3].children[0].text, "语言|法律");
+  assert.equal(cells[3].children[1].tag, "br");
+  assert.equal(cells[3].children[2].text, "条件 [2]");
+  assert.equal(body.children[1].children[3].children[0].tag, "text");
+  assert.equal(tail.children[0].text, "后续说明");
+  assert.equal(second.children[0].tag, "table");
+  displayAnswer(host, "A | B\n普通文字\n~~~\n|A|B|\n|---|---|\n~~~");
+  assert.ok(host.children.every(x => x.cls !== "sp-table-wrap"));
+});
+
+test("model keys are isolated by API address", () => {
+  const {modelTarget} = require("./main.js");
+  const first = modelTarget("https://example.org/v1/","model-1");
+  assert.equal(first.id, modelTarget("https://example.org/v1","model-2").id);
+  assert.notEqual(first.id, modelTarget("https://other.example.org/v1","model-1").id);
+  assert.equal(modelTarget("https://api.deepseek.com","deepseek-flash").id,"seu-pulse-deepseek");
+  for (const url of ["http://example.org","https://user@example.org","https://example.org/?key=x"])
+    assert.throws(() => modelTarget(url,"test"));
 });

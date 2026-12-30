@@ -37,7 +37,7 @@ ACTION = r"补交|补充材料|提交材料|提交申请|确认参加|办理手�
 
 
 def load_profile(path=PROFILE_PATH):
-    return json.loads(path.read_text()) if path.exists() else None
+    return json.loads(path.read_bytes()) if path.exists() else None
 
 
 def hit(word, text):
@@ -399,6 +399,10 @@ def local_nodes(text):
             clause,
         ):
             left = clause[max(0, match.start() - 28) : match.start()]
+            # 后一个日期有独立的活动标记时，不沿用前半句的截止标记。
+            tail = re.split(r"[,，]", left)[-1]
+            if re.search(r"活动日期|(?:活动|讲座|报告|会议|比赛|培训|面试|考试|开讲|宣讲|举办|演出)时间", tail):
+                left = tail
             right = clause[match.end() : match.end() + 12]
             if re.search("截止|截至|最晚", left) or re.match(
                 r"\s*(?:前|截止|之前)", right
@@ -423,7 +427,7 @@ def local_nodes(text):
                     + "截止"
                 )
             elif re.search(
-                "讲座时间|活动时间|开讲时间|报告时间|会议时间|比赛时间|宣讲时间|举办时间|演出时间|面试时间|考试时间|培训时间",
+                "活动日期|讲座时间|活动时间|开讲时间|报告时间|会议时间|比赛时间|宣讲时间|举办时间|演出时间|面试时间|考试时间|培训时间",
                 left,
             ) or re.match(r"\s*(举行|举办|开讲|开展)", right):
                 name = "活动开始"

@@ -151,39 +151,149 @@
 }
 .seup .sp-chat {
   height: 100%;
+  max-width: 840px;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  padding-block: 12px;
+}
+.seup .sp-chat .sp-top { margin: 0; gap: 6px; }
+.seup .sp-chat h1 {
+  font-size: 1.1em;
   padding-bottom: 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  margin: 0;
 }
 .seup .sp-history {
-  flex: 1;
-  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: 0 8px;
+  overscroll-behavior: contain;
+}
+.seup .sp-welcome {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  max-width: 28em;
+  margin: auto;
+  padding: clamp(18px, 10vh, 100px) 0 24px;
+}
+.seup .sp-welcome h2 { margin: 0; font-size: 1.55em; }
+.seup .sp-welcome p { margin: 0 0 10px; color: var(--text-muted); }
+.seup .sp-welcome button {
+  border-radius: 12px;
+  background: var(--background-secondary);
+  height: auto;
+  white-space: normal;
+  text-align: left;
+  padding: 10px 14px;
+  box-shadow: none;
 }
 .seup .sp-msg {
-  width: fit-content;
-  max-width: 90%;
-  padding: 14px 18px;
   white-space: pre-wrap;
-  border-radius: 16px 16px 16px 3px;
-  background: var(--background-secondary);
-  margin: 14px 0;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+  padding: 0;
+  margin: 24px 0;
+}
+.seup .sp-msg:not(.sp-me)::before {
+  content: "SEU Pulse";
+  display: block;
+  font-size: .84em;
+  font-weight: 650;
+  color: var(--text-accent);
+  margin-bottom: 6px;
+  user-select: none;
 }
 .seup .sp-me {
+  width: fit-content;
+  max-width: 85%;
   margin-left: auto;
-  border-radius: 16px 16px 3px 16px;
-  background: var(--interactive-accent);
-  color: var(--text-on-accent);
 }
-.seup .sp-msg button {
-  margin-top: 8px;
-  flex-shrink: 0;
+.seup .sp-me .sp-message-text {
+  border-radius: 18px 18px 4px 18px;
+  padding: 10px 16px;
+  background: var(--background-secondary);
+  background: color-mix(in srgb, var(--interactive-accent) 11%, var(--background-primary));
+  color: var(--text-normal);
 }
+.seup .sp-msg button { margin-top: 8px; flex-shrink: 0; }
+.seup .sp-msg .sp-copy, .seup .sp-actions > button, .seup .sp-actions summary {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  box-shadow: none;
+  border: 0;
+  background: transparent;
+  height: auto;
+  padding: 4px 7px;
+  border-radius: 7px;
+  user-select: none;
+  cursor: pointer;
+}
+.seup .sp-msg .sp-copy { display: flex; gap: 7px; margin-top: 4px; }
+.seup .sp-me .sp-copy { margin-left: auto; }
+.seup .sp-copy::before {
+  content: "";
+  width: 9px;
+  height: 11px;
+  border: 1.4px solid currentColor;
+  border-radius: 2px;
+  box-shadow: -3px -3px 0 -1px var(--background-primary), -3px -3px 0 0 currentColor;
+}
+.seup .sp-chat :is(.sp-copy,.sp-actions button,.sp-actions summary,.sp-welcome button):hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+.seup .sp-footer { padding-top: 6px; }
+.seup .sp-actions { display: flex; align-items: center; flex-wrap: wrap; }
+.seup .sp-actions > button:last-child { margin-left: auto; }
+.seup .sp-actions details { position: relative; margin: 0; }
+.seup .sp-menu {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  z-index: 2;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-s);
+  display: grid;
+  padding: 5px;
+  max-height: 40vh;
+  overflow: auto;
+}
+.seup .sp-menu button { justify-content: flex-start; box-shadow: none; background: transparent; }
+.seup .sp-compose {
+  border-radius: 18px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  box-shadow: var(--shadow-s);
+  align-items: flex-end;
+  padding: 10px;
+  margin: 6px 0;
+}
+.seup .sp-compose:focus-within { border-color: var(--interactive-accent); }
 .seup .sp-compose textarea {
   flex: 1;
-  min-height: 70px;
-  resize: vertical;
   min-width: 0;
+  min-height: 3.5em;
+  max-height: 28vh;
+  field-sizing: content;
+  resize: none;
+  background: transparent;
+  font: inherit;
+  padding: 4px 6px;
+  border: none;
+  box-shadow: none;
+}
+.seup .sp-compose button { border-radius: 12px; }
+.seup .sp-footer small { display: block; font-size: .76em; line-height: 1.5; }
+@container (max-width: 420px) {
+  .seup .sp-chat { padding: 6px; }
+  .seup .sp-me { max-width: 94%; }
+  .seup .sp-chat .sp-brand { display: none; }
+  .seup .sp-menu { left: -50px; }
 }
 @container (max-width:480px) {
   .seup .sp-task,
@@ -252,3 +362,52 @@
 .seup .sp-history .sp-msg a {
   cursor: pointer;
 }
+
+.seup .sp-connect { max-width: 36rem; line-height: 1.65; }
+.seup .sp-connect input { width: 100%; }
+.seup .sp-connect [role="status"] { color: var(--text-accent); }
+
+.seup .sp-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  margin: 12px 0 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  white-space: normal;
+}
+.seup .sp-table-wrap:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+.seup .sp-answer-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .94em;
+  line-height: 1.6;
+  margin: 0;
+}
+.seup .sp-answer-table :is(th, td) {
+  padding: 10px 12px;
+  min-width: 8em;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  color: var(--text-normal);
+  border: 0;
+  border-inline-end: 1px solid var(--background-modifier-border);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.seup .sp-answer-table th {
+  font-weight: 600;
+  background: var(--background-secondary);
+  white-space: nowrap;
+}
+.seup .sp-answer-table td { border-top: 1px solid var(--background-modifier-border); }
+.seup .sp-answer-table tr > :last-child { border-inline-end: 0; }
+.seup .sp-answer-table tbody tr:hover { background: var(--background-modifier-hover); }
+.seup .sp-answer-table .sp-start { text-align: start; }
+.seup .sp-answer-table .sp-end { text-align: end; }
+.seup .sp-answer-table .sp-center { text-align: center; }

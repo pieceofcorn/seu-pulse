@@ -1,3 +1,7 @@
+import { displayAnswer } from "./answer";
+export { displayAnswer };
+import { backendCommand, portableRoot, suggestedRoot } from "./backend";
+export { backendCommand, portableRoot, suggestedRoot };
 import { pageLinks, outputTitle, saveNote, outputFolder } from "./notes";
 export { pageLinks, outputTitle, saveNote, noteMarkdown } from "./notes";
 import {
@@ -12,6 +16,10 @@ import {
 } from "obsidian";
 import { spawn, ChildProcess } from "node:child_process";
 
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { win32 } from "node:path";
+
 const TYPE = "seu-pulse";
 const modes = ["重要通知", "所有通知", "最近通知"];
 const TASK = "seu-pulse-tasks",
@@ -21,6 +29,8 @@ type SourceChoice = { id: string; name: string; url: string };
 type SearchScope = {
   local: boolean;
   online: boolean;
+  internet?: boolean;
+  search_url?: string;
   cache: boolean;
   selected: string[] | null;
   websites?: string[];
@@ -40,6 +50,11 @@ function defaultScope(): SearchScope {
 const defaults = {
   scope: defaultScope(),
   root: "",
+  storageKey: "",
+  modelUrl: "https://api.deepseek.com",
+  modelName: "deepseek-flash",
+  analysisModel: "",
+  reviewModel: "",
   distro: "Ubuntu",
   minutes: 30,
   focus: "",
@@ -49,6 +64,17 @@ const defaults = {
   shareProfile: false,
   firstOpen: true,
 };
+export function modelTarget(raw: string, name: string) {
+  const url = raw.trim().replace(/\/+$/, "");
+  if (!/^https:\/\/[a-z0-9.-]+(?::443)?(?:\/[\w./-]*)?$/.test(url)
+      || url.includes("..") || !new URL(url).hostname)
+    throw Error("请填写不含凭据和查询参数的 HTTPS API 根地址");
+  if (!/^[\w./:+-]{1,128}$/.test(name)) throw Error("请填写有效的模型 ID");
+  const id = url === defaults.modelUrl ? "seu-pulse-deepseek"
+    : "seu-pulse-model-" + createHash("sha256").update(url).digest("hex").slice(0, 32);
+  return { url, model: name, id };
+}
+
 const words = (s: string) =>
   s
     .split(/[,，\n]/)
@@ -89,6 +115,9 @@ type Row = {
   facets?: Record<string, string[]>;
   related?: { title: string; url: string | null }[];
   attachments?: string[];
+  body_source?: string;
+  detail_warning?: string;
+  partial?: boolean;
   revision_count?: number;
   error: string | null;
   published: string;
@@ -189,7 +218,7 @@ export default class Pulse extends Plugin {
           void this.show();
         }
         this.alertTimer = window.setInterval(() => void this.remind(), 60000);
-        if (!old.length && this.settings.firstOpen && this.settings.root) {
+        if (!old.length && this.settings.firstOpen && (this.settings.root || process.platform === "win32")) {
           this.settings.firstOpen = false;
           void this.show().then(() => this.saveData(this.settings));
         }
@@ -238,25 +267,96 @@ export default class Pulse extends Plugin {
       if (l.view instanceof Tasks) await l.view.refresh();
   }
   async call(op: string, extra: Record<string, unknown> = {}): Promise<any> {
-    const s = this.settings;
-    if (!s.root.startsWith("/") || (this.closing && !extra.closing))
-      throw Error("请检查 SEU Pulse 项目绝对路径");
-    const apiKey =
-      op === "chat" || op === "next" || op === "review"
-        ? this.app?.secretStorage?.getSecret("seu-pulse-deepseek") || undefined
-        : undefined;
-    const py = s.root + "/.venv/bin/python";
-    const win = process.platform === "win32";
-    const args = ["-m", "seu_pulse.desktop"];
-    const proc = spawn(
-      win ? "wsl.exe" : py,
-      win ? ["-d", s.distro, "--cd", s.root, "--exec", py, ...args] : args,
-      {
-        cwd: win ? undefined : s.root,
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "ignore"],
-      },
-    );
+    return this.request(this.settings, op, extra);
+  }
+  connecting = false;
+  async connect(root: string, distro: string, previous = "") {
+    if (this.connecting || this.busy || this.children.size || this.closing)
+      throw Error("请等待当前任务结束后再连接");
+    this.connecting = true;
+    try {
+      root = portableRoot(root);
+      let storageKey = this.settings.storageKey;
+      previous = portableRoot(previous);
+      if (previous && (!root || !backendCommand(root, distro).storage || storageKey))
+        throw Error("仅首次连接支持迁移的便携版时可导入旧数据。");
+      if (root) {
+        const target = backendCommand(root, distro);
+        if (target.edition) {
+          const status = await this.checkBackend(root, distro);
+          new Notice(status, 8000);
+          if (target.storage) {
+            if (!storageKey) {
+              const old = this.settings.root;
+              if (!previous && [old, root].some(path => /^[A-Za-z]:[\\/]/.test(path) &&
+                  existsSync(win32.join(path, "data", "runtime", "seu-pulse.db"))))
+                throw Error("检测到旧数据库，请在设置中填写旧版目录后再应用，避免误用空库。");
+              storageKey = randomBytes(16).toString("hex");
+              const result = await this.request({ ...this.settings, root, distro, storageKey },
+                "prepareStorage", { previous });
+              if (!result?.prepared) throw Error("数据目录初始化失败，请保留旧目录并检查版本。");
+              if (previous) new Notice("已复制 " + result.notices + " 条通知，旧目录保留。");
+            }
+            await this.request({ ...this.settings, root, distro, storageKey }, "feed", {});
+          }
+        }
+      }
+      if (this.closing || this.busy || this.children.size) throw Error("任务状态已变化，请重试");
+      await this.saveData({ ...this.settings, root, distro, storageKey });
+      this.settings.storageKey = storageKey;
+      this.settings.root = root;
+      this.settings.distro = distro;
+      await this.repaint();
+      if (root) {
+        new Notice("后端已连接，正在同步校园通知");
+        await this.sync();
+      }
+    } finally {
+      this.connecting = false;
+    }
+  }
+  async checkBackend(root: string, distro: string) {
+    const { edition } = backendCommand(root, distro);
+    const result = await this.request({ ...this.settings, root, distro }, "health", {});
+    if (!["ready", "absent", "broken"].includes(result?.ocr))
+      throw Error("无法确认 OCR 组件状态，请核对后端版本及文件完整性");
+    if (result?.protocol !== 1 || !/^\d+\.\d+\.\d+$/.test(result.python))
+      throw Error("后端不支持环境检查，请核对插件和后端版本");
+    const missing = [
+      !result.ai && "AI",
+      !result.pdf && "PDF",
+      !result.office && "Office",
+      (result.ocr === "broken" || (edition === "full" && result.ocr !== "ready")) && "OCR",
+    ].filter(Boolean);
+    if (missing.length) throw Error("组件加载失败，请检查 " + missing.join("、"));
+    return "Python " + result.python + " · AI、PDF、Office 可加载 · " +
+      (result.ocr === "ready" ? "OCR 可加载" : "未安装扫描件 OCR");
+  }
+  private async request(s: typeof defaults, op: string, extra: Record<string, unknown>): Promise<any> {
+    if (this.closing && !extra.closing) throw Error("插件正在关闭");
+    const { command, args, cwd, storage } = backendCommand(s.root, s.distro);
+    if (storage && op !== "health" && !s.storageKey)
+      throw Error("请在设置中重新应用后端目录，完成数据初始化。");
+    const target = ["chat", "next", "review"].includes(op)
+      ? modelTarget(s.modelUrl, (op === "next" ? s.analysisModel : op === "review" ? s.reviewModel : "") || s.modelName)
+      : undefined;
+    const apiKey = target ? this.app?.secretStorage?.getSecret(target.id) || undefined : undefined;
+    const custom = target && (target.url !== defaults.modelUrl || target.model !== defaults.modelName);
+    if (target && target.url !== defaults.modelUrl && !apiKey)
+      throw Error("当前模型服务尚未配置密钥，请到设置中保存");
+    // 仅调用模型的请求需要后端环境密钥。显式密钥仍仅通过 stdin 传递。
+    const env = { ...process.env };
+    if (apiKey || !["chat", "next", "review"].includes(op)) {
+      for (const key of Object.keys(env))
+        if (key.toUpperCase() === "DEEPSEEK_API_KEY") delete env[key];
+    }
+    const proc = spawn(command, args, {
+      env,
+      cwd,
+      windowsHide: true,
+      shell: false,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
     this.children.add(proc);
     return new Promise((resolve, reject) => {
       let out = "";
@@ -265,14 +365,20 @@ export default class Pulse extends Plugin {
           proc.stdin?.destroy();
           proc.kill();
         },
-        extra.closing ? 31000 : op === "collect" ? 545000 : 200000,
+        op === "health" ? 30000 : extra.closing ? 7500 : op === "collect" ? 545000 : 200000,
       );
       proc.stdout?.setEncoding("utf8").on("data", (chunk) => (out += chunk));
-      proc.on("error", () => reject(Error("无法启动 Python 或 WSL")));
+      proc.on("error", () =>
+        reject(
+          Error("无法启动后端。便携版请选择含 seu-pulse.json 的文件夹，源码版请检查 .venv 或 WSL 配置"),
+        ),
+      );
       proc.on("close", (code) => {
         window.clearTimeout(timeout);
         this.children.delete(proc);
         try {
+          if (code === 124)
+            return reject(Error("后端运行超时，请检查网站或模型连接"));
           if (code !== 0) throw Error();
           resolve(JSON.parse(out));
         } catch {
@@ -281,13 +387,14 @@ export default class Pulse extends Plugin {
       });
       proc.stdin?.on("error", () => {});
       proc.stdin?.write(
-        JSON.stringify({
+        JSON.stringify(op === "health" ? { op, watch: true } : {
           op,
           watch: true,
           focus: words(s.focus),
           blocked: words(s.blocked),
           registered: words(s.registered),
           ...extra,
+          ...(storage ? { storageKey: s.storageKey } : {}),
           ...(["chat", "feed", "alerts", "review"].includes(op)
             ? {
                 scope:
@@ -296,7 +403,7 @@ export default class Pulse extends Plugin {
                     : s.scope,
               }
             : {}),
-          apiKey,
+          ...(custom ? { modelConfig: { url: target.url, model: target.model }, modelKey: apiKey } : { apiKey }),
         }) + "\n",
       );
     });
@@ -377,11 +484,29 @@ class ScopeModal extends Modal {
       s = this.draft;
     el.empty();
     el.createEl("p", {
-      text: "只影响校园助手。日常采集照常运行。全部关闭可停用材料检索，保留聊天和画像访谈。关闭官网访问后仍会调用 DeepSeek，发送问题与获准读取的材料。",
+      text: "仅影响校园助手。校园模式下校外链接需单次授权或加入下方入口。开放模式允许自动跟进跨站 HTTPS 页面和附件，所读内容会发给模型服务。日常通知采集不变。",
     });
+    if (!s.online) {
+      el.createEl("p", { text: "已保留旧版禁止联网的设置。请选择模式并保存后恢复联网。" });
+    }
+    new Setting(el).setName("联网模式").addDropdown(t => {
+      if (!s.online) t.addOption("legacy", "请选择模式");
+      t.addOption("campus", "校园模式").addOption("internet", "开放互联网模式")
+        .setValue(!s.online ? "legacy" : s.internet ? "internet" : "campus")
+        .onChange(v => {
+          s.online = v !== "legacy";
+          if (v === "internet") s.internet = true;
+          else delete s.internet;
+          this.draw();
+        });
+    });
+    if (s.internet && s.online)
+      new Setting(el).setName("通用搜索 · SearXNG（可选）")
+        .setDesc("使用可信的 HTTPS 服务，需支持 JSON。搜索词会发给该服务或学术索引 Crossref。留空仍可阅读网址、跟进跨站链接和检索论文。")
+        .addText(t => t.setPlaceholder("https://…/search").setValue(s.search_url || "")
+          .onChange(v => { s.search_url = v.trim(); }));
     for (const [key, label] of [
       ["local", "本地通知库"],
-      ["online", "联网读取授权网页和学校官网"],
       ["discover", "自动找网址 · 东大全校公开网站（所有专业、本科及研究生）"],
       ["cache", "读取已保存的官网快照"],
     ] as const) {
@@ -438,7 +563,9 @@ class ScopeModal extends Modal {
     }
     const general = section(el, "授权任意公开网页或导师主页");
     general.createEl("p", {
-      text: "允许读取下列入口及其同站同协议链接。支持网页、文本、PDF、DOCX、XLSX、PPTX，不发送登录凭据。每行一个网址。临时查询可直接把链接发给助手，无需永久授权。",
+      text: s.internet
+        ? "以下网址作为常用入口。开放模式还会跟进公开 HTTPS 跨站链接。每行一个网址。"
+        : "允许读取下列入口及其同站同协议链接。支持网页、文本、PDF、DOCX、XLSX、PPTX，不发送登录凭据。每行一个网址。临时查询可直接把链接发给助手，无需永久授权。",
     });
     const urls = general.createEl("textarea", {
       placeholder: "https://example.edu/people/",
@@ -489,6 +616,9 @@ class ScopeModal extends Modal {
             return pages[0];
           });
         }
+        if (!s.internet || !s.search_url) delete s.search_url;
+        else if (!/^https:\/\/[a-z0-9.-]+(?:\/[\w./-]*)?$/i.test(s.search_url))
+          throw Error("搜索地址需为无参数的 HTTPS 地址");
         await this.refresh(s);
         await this.pulse.saveData({ ...this.pulse.settings, scope: s });
         this.pulse.settings.scope = s;
@@ -511,6 +641,32 @@ class Options extends PluginSettingTab {
       p = this.pulse,
       s = p.settings;
     el.empty();
+    let root = s.root, distro = s.distro, previous = "";
+    if (process.platform === "win32" && !s.storageKey)
+      new Setting(el).setName("从旧版导入（首次可选）")
+        .setDesc("新用户留空。升级前先停止旧版采集并备份，填写含 data 的旧后端文件夹。应用时复制通知、画像和推荐，不复制密钥、日志和附件缓存。")
+        .addText(t => t.setPlaceholder("旧版文件夹路径").onChange(v => { previous = v.trim(); }));
+    new Setting(el)
+      .setName("后端目录")
+      .setDesc("请选择可信目录。Windows 请粘贴含 seu-pulse.json 的文件夹路径，点击下方“应用并同步”。插件不会安装或更新依赖。")
+      .addText((t) => t.setPlaceholder("选择含 seu-pulse.json 的解压目录或源码目录").setValue(root)
+        .onChange((v) => { root = v.trim().replace(/^"([^"]+)"$/, "$1"); }));
+    if (process.platform === "win32")
+      new Setting(el).setName("WSL 发行版（仅 Linux 路径使用）")
+        .addText((t) => t.setValue(distro).onChange((v) => { distro = v.trim(); }));
+    new Setting(el)
+      .setName("本地环境检查")
+      .setDesc("会运行指定目录的后端并检查组件导入。不会采集、调用模型或保存路径。请点击下方“应用并同步”保存。旧版后端可能不支持检查。")
+      .addButton((b) => b.setButtonText("检查环境").onClick(async () => {
+        b.setDisabled(true);
+        try {
+          new Notice(await p.checkBackend(root, distro), 10000);
+        } catch (e) {
+          new Notice(String(e), 10000);
+        } finally {
+          b.setDisabled(false);
+        }
+      }));
     new Setting(el)
       .setName("校园助手检索范围")
       .setDesc("选择本地通知、官网、历史快照及允许查阅的栏目")
@@ -518,12 +674,36 @@ class Options extends PluginSettingTab {
         b.setButtonText("管理范围").onClick(() => new ScopeModal(p).open()),
       );
     const store = p.app.secretStorage;
-    const id = "seu-pulse-deepseek";
+    let address = s.modelUrl, model = s.modelName, analysis = s.analysisModel, review = s.reviewModel;
+    new Setting(el).setName("模型服务").setDesc("默认 DeepSeek。也可使用支持 Chat Completions 和工具调用的兼容服务。切换后，问题、获准材料及已开启的分析任务将发往新地址。")
+      .addDropdown(t => t.addOption("deepseek", "DeepSeek").addOption("custom", "自定义兼容接口")
+        .setValue(address === defaults.modelUrl ? "deepseek" : "custom")
+        .onChange(v => {
+          address = v === "deepseek" ? defaults.modelUrl : "";
+          model = v === "deepseek" ? defaults.modelName : "";
+          urlField.value = address;
+          modelField.value = model;
+          key.value = "";
+          key.placeholder = "请核对服务地址并保存";
+        }));
+    let urlField: HTMLInputElement, modelField: HTMLInputElement;
+    new Setting(el).setName("API 根地址").setDesc("填写可信的 HTTPS 地址，不含 /chat/completions。不同地址分别保存密钥。")
+      .addText(t => { urlField = t.inputEl; t.setValue(address).onChange(v => {
+        address = v.trim(); key.value = ""; key.placeholder = "已更换地址，请核对密钥";
+      }); });
+    new Setting(el).setName("默认模型 ID").addText(t => {
+      modelField = t.inputEl; t.setValue(model).onChange(v => { model = v.trim(); });
+    });
+    new Setting(el).setName("通知分析模型").setDesc("同一服务下的模型 ID，留空使用默认模型。")
+      .addText(t => t.setValue(analysis).onChange(v => { analysis = v.trim(); }));
+    new Setting(el).setName("推荐模型").setDesc("同一服务下的模型 ID，留空使用默认模型。")
+      .addText(t => t.setValue(review).onChange(v => { review = v.trim(); }));
+    const id = modelTarget(s.modelUrl, s.modelName).id;
     let key: HTMLInputElement;
     const api = new Setting(el)
-      .setName("DeepSeek API Key")
+      .setName("API Key")
       .setDesc(
-        "保存到 Obsidian 密钥库，聊天与自动分析共用。留空并保存可恢复使用后端密钥。",
+        "保存到 Obsidian 密钥库，留空保留对应地址已有密钥。仅默认服务可回退到后端环境变量。",
       );
     api
       .addText((t) => {
@@ -532,10 +712,10 @@ class Options extends PluginSettingTab {
         key.autocomplete = "off";
         key.placeholder = store?.getSecret(id)
           ? "已保存 · 输入可替换"
-          : "使用后端环境或 .env";
+          : "请输入当前服务密钥";
       })
       .addButton((b) =>
-        b.setButtonText("保存").onClick(() => {
+        b.setButtonText("保存模型配置").onClick(async () => {
           if (!store) {
             new Notice("请升级 Obsidian 至 1.11.4 或更高版本");
             return;
@@ -545,30 +725,48 @@ class Options extends PluginSettingTab {
             new Notice("请检查密钥格式");
             return;
           }
-          store.setSecret(id, v);
-          key.value = "";
-          this.display();
-          new Notice(v ? "密钥已保存" : "已切换至后端密钥");
+          try {
+            const target = modelTarget(address, model);
+            if (analysis) modelTarget(address, analysis);
+            if (review) modelTarget(address, review);
+            if (target.url !== defaults.modelUrl && !v && !store.getSecret(target.id))
+              throw Error("新服务需要单独的 API Key");
+            if (v) store.setSecret(target.id, v);
+            const patch = { modelUrl: target.url, modelName: model, analysisModel: analysis, reviewModel: review };
+            await p.saveData({ ...s, ...patch });
+            Object.assign(s, patch);
+            for (const leaf of p.app.workspace.getLeavesOfType(CHAT))
+              if (leaf.view instanceof Chat) leaf.view.resetScope();
+            this.display();
+            new Notice("已保存模型配置");
+          } catch (e) { new Notice(String(e)); }
         }),
-      );
+      )
+      .addButton(b => b.setButtonText("清除已保存密钥").onClick(() => {
+        store?.setSecret(id, "");
+        key.value = "";
+        key.placeholder = "未保存";
+        new Notice("已清除当前已保存服务的密钥");
+      }));
     new Setting(el)
       .setName("测试已保存的密钥")
-      .setDesc("向 DeepSeek 发送一条简短测试消息，不含画像或通知。")
+      .setDesc("发送一次模拟工具调用请求，可能计费。不发送画像、历史或通知。")
       .addButton((b) =>
         b.setButtonText("测试连接").onClick(async () => {
           b.setDisabled(true);
           try {
-            if (key.value) {
-              new Notice("请先保存新密钥");
+            if (key.value || address !== s.modelUrl || model !== s.modelName) {
+              new Notice("请先保存模型配置");
               return;
             }
             const r = await p.call("chat", {
-              question: "连接测试，请简短回复正常",
+              question: "连接测试",
+              connectionTest: true,
               ids: [],
             });
-            new Notice(r.error || "DeepSeek 连接正常");
+            new Notice(r.error || (r.tools ? "连接和工具调用测试通过" : "未验证工具调用，请检查模型和后端版本"));
           } catch {
-            new Notice("无法连接 Python 后端");
+            new Notice("无法连接后端，请检查服务地址、密钥和后端目录");
           } finally {
             b.setDisabled(false);
           }
@@ -598,8 +796,6 @@ class Options extends PluginSettingTab {
         }),
       );
     for (const [key, title] of [
-      ["root", "本机后端绝对路径（Windows 填 WSL 路径）"],
-      ["distro", "Windows 的 WSL 发行版"],
       ["focus", "关注词（逗号分隔）"],
       ["registered", "已报名项目关键词（仅本地，逗号分隔）"],
       ["blocked", "屏蔽词（仅在本地过滤）"],
@@ -623,7 +819,7 @@ class Options extends PluginSettingTab {
     new Setting(el)
       .setName("启用新通知分析")
       .setDesc(
-        "向 DeepSeek 发送新增官网通知，产生 API 费用。自动分析不会发送用户画像。",
+        "向模型服务发送新增官网通知，产生 API 费用。自动分析不会发送用户画像。",
       )
       .addToggle((t) =>
         t.setValue(s.model).onChange(async (v) => {
@@ -633,8 +829,12 @@ class Options extends PluginSettingTab {
       );
     new Setting(el).addButton((b) =>
       b.setButtonText("应用并同步").onClick(async () => {
-        await p.repaint();
-        await p.sync();
+        try {
+          await p.connect(root, distro, previous);
+          this.display();
+        } catch (e) {
+          new Notice(String(e));
+        }
       }),
     );
   }
@@ -832,6 +1032,32 @@ class Inbox extends Page {
   }
   async refresh() {
     const id = ++this.gen;
+    if (!this.p.settings.root && process.platform === "win32") {
+      if (this.contentEl.querySelector(".sp-connect")) return;
+      const el = this.frame("连接 Windows 后端").createDiv({ cls: "sp-connect" });
+      el.createEl("p", { text: "解压一个后端包即可，无需安装 Python。基础版适合日常使用，完整版还支持扫描件识别。" });
+      el.createEl("p", { text: "请选择“全部解压”，保留整个文件夹。新版数据保存在本机。旧用户请先到设置填写旧版目录，再连接新版。" });
+      el.createEl("p", { text: "在资源管理器中打开含 seu-pulse.json 的文件夹，按 Ctrl+L、Ctrl+C 复制地址，粘贴到下方。" });
+      const input = el.createEl("input", { type: "text", placeholder: "粘贴解压后的文件夹路径" });
+      input.setAttribute("aria-label", "Windows 后端目录");
+      input.value = suggestedRoot();
+      el.createEl("p", { text: "请核对目录。连接会运行此目录的程序并访问学校公开网站。只使用自己信任的后端。" });
+      const feedback = el.createEl("p", { attr: { role: "status" } });
+      button(el, "连接并同步", async () => {
+        try {
+          const root = portableRoot(input.value);
+          if (!/^[A-Za-z]:[\\/]/.test(root)) throw Error("请粘贴本机 Windows 文件夹的完整路径");
+          if (!backendCommand(root, "").edition)
+            throw Error("未找到 seu-pulse.json。请检查是否还需打开下一层文件夹。源码用户请在设置中配置。");
+          feedback.setText("正在检查本地组件…");
+          await this.p.connect(root, this.p.settings.distro);
+        } catch (e) {
+          feedback.setText(e instanceof Error ? e.message : String(e));
+        }
+      }, true);
+      el.createEl("p", { text: "采集和待办可直接使用。需要 AI 时，在设置 → SEU Pulse 保存自己的 模型密钥。" });
+      return;
+    }
     try {
       const rows: Row[] = await this.p.call("feed");
       if (id !== this.gen) return;
@@ -876,7 +1102,11 @@ class Inbox extends Page {
       el.createEl("small", {
         text: list.length
           ? list.length + " 条 · 按发布时间排列"
-          : "暂无符合条件的通知",
+          : !rows.length && (this.p.busy || this.p.connecting)
+            ? "正在首次同步，请稍候。完成后请查看“所有通知”。"
+            : this.mode === 0 && rows.length
+              ? "已收录 " + rows.length + " 条通知。先看“所有通知”，也可以在校园助手里告诉我你长期关注什么。"
+              : "暂无符合条件的通知",
       });
       list.forEach((r) => this.card(el, r, expanded.has(r.id)));
       this.contentEl.scrollTop = scroll;
@@ -960,16 +1190,22 @@ class Inbox extends Page {
       const refs = section(d, "查看依据");
       for (const q of m.evidence_refs) refs.createEl("blockquote", { text: q });
     }
+    if (r.detail_warning)
+      box.createEl("p", { text: "本次未能更新正文。" + r.detail_warning +
+        (r.content ? "。下方为本地已有内容，请以学校原文为准。" : "") });
+    if (r.partial)
+      box.createEl("p", { text: "仅提取了部分 PDF 文字，请打开附件核对完整内容。" });
     if (r.content)
       prose(
         section(
           box,
-          r.status === "missing_content" ? "官网摘要" : "官网原文与摘录",
+          r.status === "missing_content" ? "官网摘要" :
+            r.body_source === "pdf" ? "官网内嵌 PDF 摘录" : "官网原文与摘录",
         ),
         r.content,
       );
-    else box.createEl("p", { text: "暂无可读正文，请查看学校原文。" });
-    for (const u of r.attachments ?? []) link(box.createEl("p"), "官网附件", u);
+    else if (!r.detail_warning) box.createEl("p", { text: "暂无可读正文，请查看学校原文。" });
+    (r.attachments ?? []).forEach((u, i) => link(box.createEl("p"), "官网附件 " + (i + 1), u));
     for (const t of r.related ?? []) link(box.createEl("p"), t.title, t.url);
     const meta = section(box, "分类与关注原因");
     for (const [k, v] of Object.entries(r.facets ?? {}))
@@ -1108,31 +1344,38 @@ const education: Record<string, string> = {
   学历: "degree",
   入学年份: "enrollment_year",
 };
-function displayAnswer(el: HTMLElement, text: string) {
-  el.empty();
-  for (const line of text.split("\n")) {
-    const row = el.createEl(/^#+ /.test(line) ? "h3" : "div");
-    line
-      .replace(/^#+ /, "")
-      .split(/(\*\*[^*]+\*\*)/g)
-      .forEach((part) => {
-        if (part.startsWith("**"))
-          row.createEl("strong", { text: part.slice(2, -2) });
-        else row.appendText(part);
-      });
-  }
-}
 const toolLabels: Record<string, string> = {
+  search_internet: "互联网搜索",
+  search_academic: "学术检索",
+  extract_links: "提取链接",
+  read_attachment: "读取附件",
+  verify_evidence: "核对原文引句",
   search_web: "自动查找网址",
   search_cache: "搜索历史资料",
   search_notices: "检索本地通知",
   search_official: "检索学校官网",
   read_document: "阅读原文",
   read_webpage: "读取授权网页",
+  archive_scan: "历史栏目翻页",
+  archive_read: "核对项目原文",
   read_profile: "读取授权画像",
   prepare_todo: "准备待办",
   propose_profile: "准备画像更新",
 };
+function copyMessage(el: HTMLElement, text: string, question = false) {
+  const name = question ? "复制问题" : "复制回答";
+  const copy = button(el, name, async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      new Notice(question ? "已复制问题" : "已复制回答");
+    } catch {
+      new Notice("剪贴板不可用，请选中文字后按 Ctrl+C");
+    }
+  });
+  copy.className = "sp-copy";
+  copy.title = name;
+}
+
 class Chat extends Page {
   getViewType() {
     return CHAT;
@@ -1148,14 +1391,19 @@ class Chat extends Page {
   previous: string[] = [];
   guidance = false;
   scopeEpoch = 0;
+  scopeButton?: HTMLButtonElement;
+  scopeTitle() {
+    return this.p.settings.scope.internet && this.p.settings.scope.online ? "检索范围 · 开放" : "检索范围";
+  }
   resetScope() {
+    this.scopeButton?.setText(this.scopeTitle());
     this.scopeEpoch++;
     this.turns = [];
     this.results = [];
     this.previous = [];
     if (this.history) {
       this.history
-        .querySelectorAll("button")
+        .querySelectorAll<HTMLButtonElement>("button:not(.sp-copy)")
         .forEach((b) => (b.disabled = true));
       this.guidance = false;
       this.bubble("检索范围已更新，后续提问从新上下文开始。");
@@ -1163,7 +1411,7 @@ class Chat extends Page {
   }
   requestReview() {
     const b = this.bubble(
-      "用已确认的画像重选重要通知？将向 DeepSeek 发送学籍、目标、兴趣、长期要求、已报名与屏蔽词，以及允许检索的候选通知标题和正文节选。每批最多 16 条，会消耗 API 额度。不会重新提取事项。",
+      "用已确认的画像重选重要通知？将向模型服务发送学籍、目标、兴趣、长期要求、已报名与屏蔽词，以及允许检索的候选通知标题和正文节选。每批最多 16 条，会消耗 API 额度。不会重新提取事项。",
     );
     button(
       b,
@@ -1238,8 +1486,10 @@ class Chat extends Page {
   turns: { question: string; answer: string }[] = [];
   shared = false;
   bubble(msg: string, user = false) {
+    this.history.querySelector(".sp-welcome")?.remove();
     const b = this.history.createDiv({ cls: user ? "sp-msg sp-me" : "sp-msg" });
-    b.createDiv({ text: msg });
+    b.createDiv({ text: msg, cls: "sp-message-text" });
+    if (user) copyMessage(b, msg, true);
     this.history.scrollTop = this.history.scrollHeight;
     return b;
   }
@@ -1247,13 +1497,23 @@ class Chat extends Page {
     const el = this.frame("校园助手");
     el.addClass("sp-chat");
     this.history = el.createDiv({ cls: "sp-history" });
-    this.bubble(
-      this.p.settings.root
-        ? "想查哪个学院的通知、导师或规定？也可以告诉我最近最怕错过哪种机会。"
-        : "欢迎使用 SEU Pulse。请先按插件说明安装 Python 后端，在设置 → SEU Pulse 填写后端路径。聊天需要你自己的 DeepSeek 密钥。无需先填写个人画像。",
-    );
-    const tools = el.createDiv({ cls: "sp-bar" });
-    button(tools, "检索范围", () => new ScopeModal(this.p).open());
+    this.history.setAttribute("role", "log");
+    this.history.setAttribute("aria-label", "校园助手对话");
+    const footer = el.createDiv({ cls: "sp-footer" });
+    const actions = footer.createDiv({ cls: "sp-actions" });
+    this.scopeButton = button(actions, this.scopeTitle(), () => new ScopeModal(this.p).open());
+    const menu = section(actions, "画像与偏好");
+    const tools = menu.createDiv({ cls: "sp-menu" });
+    tools.onclick = () => { menu.open = false; };
+    menu.onkeydown = (event) => {
+      if (event.key === "Escape") {
+        menu.open = false;
+        menu.querySelector("summary")?.focus();
+      }
+    };
+    menu.addEventListener("focusout", (event) => {
+      if (!menu.contains(event.relatedTarget as Node | null)) menu.open = false;
+    });
     button(tools, "聊聊偏好", () => {
       this.guidance = true;
       this.bubble(
@@ -1270,40 +1530,66 @@ class Chat extends Page {
     button(tools, "AI 重选重要通知", () => this.requestReview());
     button(tools, "查看画像", () => this.reply("查看画像"));
     button(tools, "重要通知规则", () => this.reply("重要通知规则"));
-    button(tools, "清空对话", () => {
+    button(actions, "清空对话", () => {
       this.scopeEpoch++;
       this.turns = [];
       this.results = [];
       this.previous = [];
       this.guidance = false;
       this.history.empty();
+      welcome();
+      input.focus();
     });
-    el.createEl("small", {
-      text: "问题和所查材料将发给 DeepSeek。完整画像默认不共享，修改偏好、创建待办与笔记均需确认。",
+    const bar = footer.createDiv({ cls: "sp-compose" });
+    footer.createEl("small", {
+      text: "问题和所查材料将发给模型服务。完整画像默认不共享，修改偏好、创建待办与笔记均需确认。",
     });
-    const bar = el.createDiv({ cls: "sp-compose" }),
-      input = bar.createEl("textarea", {
-        placeholder: "输入问题，Shift + Enter 换行",
-      });
+    const input = bar.createEl("textarea", {
+      placeholder: "问问校园助手…",
+      attr: { rows: "2", "aria-label": "输入问题，Enter 发送，Shift + Enter 换行" },
+    });
+    const welcome = () => {
+      const intro = this.history.createDiv({ cls: "sp-welcome" });
+      intro.createEl("h2", { text: "今天想了解什么？" });
+      if (!this.p.settings.root) {
+        intro.createEl("p", { text: "请先在校园通知页连接后端，再到设置 → SEU Pulse 填写 模型密钥。" });
+        button(intro, "打开校园通知", () => this.p.show(TYPE));
+        return;
+      }
+      intro.createEl("p", { text: "选一个问题开始，发送前可以修改。" });
+      for (const q of ["本周有哪些报名即将截止？", "帮我找数学学院的导师主页", "重要通知规则"]) {
+        button(intro, q, () => {
+          input.value = q;
+          input.focus();
+        });
+      }
+    };
+    welcome();
     const send = button(
       bar,
       "发送",
       async () => {
         const q = input.value.trim();
         if (!q) return;
+        if (q.length > 2000) {
+          new Notice("请将问题缩短至 2000 字以内");
+          return;
+        }
         input.value = "";
         this.bubble(q, true);
+        input.focus();
+        send.setText("处理中…");
         try {
           await this.reply(q);
         } catch {
           this.bubble("未能完成请求，请检查本地后端和画像配置。");
         } finally {
-          this.history.scrollTop = this.history.scrollHeight;
-          input.focus();
+          send.setText("发送");
         }
       },
       true,
     );
+    send.title = "Enter 发送，Shift + Enter 换行";
     input.onkeydown = (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
@@ -1323,9 +1609,8 @@ class Chat extends Page {
       return;
     }
     if (q === "重要通知规则") {
-      this.bubble(
-        "重要通知显示尚未处理或发生重要变更的 L0、L1。\n\nL1 · 你确认的高优先级兴趣、关注词、已报名项目及需跟进的结果。\nL2 · 一般兴趣及普通活动。\nL0 · 重要变更或有价值通知临近截止。\nL3 · 静默存档。资格限制、过期、缺正文、重复与屏蔽也会影响结果。\n\n展开通知的“分类与关注原因”可以查看具体依据。确认偏好后可按目标和具体要求重选。最后的截止或活动日期过后会自动退出重要通知。",
-      );
+      const rules = "重要通知显示尚未处理或发生重要变更的 L0、L1。\n\nL1 · 你确认的高优先级兴趣、关注词、已报名项目及需跟进的结果。\nL2 · 一般兴趣及普通活动。\nL0 · 重要变更或有价值通知临近截止。\nL3 · 静默存档。资格限制、过期、缺正文、重复与屏蔽也会影响结果。\n\n展开通知的“分类与关注原因”可以查看具体依据。确认偏好后可按目标和具体要求重选。最后的截止或活动日期过后会自动退出重要通知。";
+      copyMessage(this.bubble(rules), rules);
       return;
     }
     if (q === "查看画像") {
@@ -1359,7 +1644,8 @@ class Chat extends Page {
           ) || "无"),
         "聊天附带画像 · " + (s.shareProfile ? "开启" : "关闭"),
       );
-      this.bubble(lines.join("\n"));
+      const profileText = lines.join("\n");
+      copyMessage(this.bubble(profileText), profileText);
       return;
     }
     if (this.shared !== s.shareProfile) {
@@ -1379,7 +1665,7 @@ class Chat extends Page {
       discoverOnce === undefined &&
       !summarizePreferences &&
       s.scope.online &&
-      !s.scope.discover &&
+      !s.scope.internet && !s.scope.discover &&
       /查|找|搜|了解|介绍|总结/.test(q) &&
       /导师|教授|老师|主页|教师|网址|官网|计软智/.test(q)
     ) {
@@ -1411,6 +1697,7 @@ class Chat extends Page {
       if (
         !links.every(
           (u) =>
+            (s.scope.internet && new URL(u).protocol === "https:") ||
             s.scope.websites?.includes(u) ||
             (s.scope.discover &&
               new URL(u).protocol === "https:" &&
@@ -1418,7 +1705,7 @@ class Chat extends Page {
         )
       ) {
         const b = this.bubble(
-          "本次允许读取以下入口及同站同协议链接，并将公开内容发给 DeepSeek？不会加入定时采集。\n" +
+          "本次允许读取以下入口及同站同协议链接，并将公开内容发给模型服务？不会加入定时采集。\n" +
             links.join("\n"),
         );
         button(
@@ -1458,14 +1745,7 @@ class Chat extends Page {
         return;
       }
       displayAnswer(pending, reply.answer);
-      button(pending, "复制回答", async () => {
-        try {
-          await navigator.clipboard.writeText(reply.answer);
-          new Notice("已复制回答");
-        } catch {
-          new Notice("剪贴板不可用，请选中文字后按 Ctrl+C");
-        }
-      });
+      copyMessage(pending, reply.answer);
       if (reply.trace?.length) {
         const steps = section(
           pending,
@@ -1515,16 +1795,29 @@ class Chat extends Page {
           if (source.kind === "仅标题或摘要")
             row.createEl("small", { text: "仅标题或摘要" });
           if (source.pdf) link(row, "PDF", source.pdf);
+          for (const entry of source.external_homepages ?? []) {
+            const url = entry.url;
+            if (typeof url !== "string" || !url.startsWith("https://")) continue;
+            const site = pending.createDiv({ cls: "sp-result" });
+            link(site, "个人主页 · " + url, url);
+            site.createEl("small", { text: "校外链接，来自来源 [" + (i + 1) + "]" });
+            button(site, "请助手读取", async () => {
+              if (epoch !== this.scopeEpoch) return;
+              await this.reply("请读取并介绍这个个人主页 " + url);
+            });
+          }
+          if (source.warning) row.createEl("small", { text: source.warning });
           if (source.ocr) row.createEl("small", { text: "OCR，需核对" });
           if (!source.pages?.length)
             row.createEl("small", { text: "未取得正文" });
           if (source.truncated) row.createEl("small", { text: "仅前十页" });
-          if (source.excerpts?.length) {
+          if (source.excerpts?.some((part: any) => part.quote?.trim())) {
             const proof = section(
               pending,
               "查看来源 " + (i + 1) + " 的相关摘录",
             );
             for (const part of source.excerpts) {
+              if (!part.quote?.trim()) continue;
               if (part.page && source.pdf)
                 link(
                   proof,

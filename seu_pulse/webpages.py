@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import re
+from threading import Lock
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 from .collectors import HtmlTree, HttpClient, Node, SourceError
@@ -79,7 +80,36 @@ def parse_direct_list(data: bytes, source: SourceConfig) -> list[CollectedNotice
     return list(items.values())
 
 
-def parse_article(data: bytes, item: CollectedNotice, source: SourceConfig) -> CollectedNotice:
+_pdf_lock = Lock()
+
+
+def embedded_text(raw):
+    """只自动读文字层。PDFium 不允许两个采集线程同时操作。"""
+    if not raw.startswith(b"%PDF-"):
+        raise SourceError("pdf", "内嵌文件未返回 PDF，请查看学校原文")
+    with _pdf_lock:
+        import pypdfium2 as pdf
+        parts = []
+        with pdf.PdfDocument(raw) as doc:
+            count = len(doc)
+            for i in range(min(count, 10)):
+                page = doc[i]
+                try:
+                    text = page.get_textpage()
+                    try:
+                        parts.append(normalized_text(text.get_text_range()) or "")
+                    finally:
+                        text.close()
+                finally:
+                    page.close()
+    body = " ".join(parts).strip()
+    if not body:
+        raise SourceError("pdf", "PDF 没有可提取文字，请查看附件或使用完整版校园助手识别扫描件")
+    partial = count > 10 or len(body) > 32000 or not all(parts)
+    return body[:32000], partial
+
+
+def parse_article(data: bytes, item: CollectedNotice, source: SourceConfig, *, client=None) -> CollectedNotice:
     tree = html_tree(data)
     # Some campus-IP restrictions return HTTP 200 with a short access notice.
     page_text = tree.root.text().lower()
@@ -89,7 +119,22 @@ def parse_article(data: bytes, item: CollectedNotice, source: SourceConfig) -> C
     if body is None:
         raise SourceError("parse", "正文容器未匹配；需核对原始 HTML 中的 content_classes")
     content = normalized_text(body.text())
-    if content is None:
+    embedded = list(dict.fromkeys(
+        urljoin(item.url, path) for n in body.walk()
+        if (path := n.attrs.get("pdfsrc"))
+        and re.fullmatch(r"/_upload/(?:[\w-]+/)*[\w.-]+\.pdf", path, re.I)
+        and urlsplit(item.url).scheme == "https"
+        and urlsplit(item.url).netloc == urlsplit(source.url).netloc
+    ))
+    # 部分讲座页只有 PDF 播放器和另一份指南的文件名，不能把文件名当成正文。
+    if embedded and content:
+        labels = normalized_text(" ".join(
+            n.text() for n in body.walk() if n.tag == "a"
+            and re.search(r"\.(pdf|docx?|xlsx?|pptx?|zip|rar)$", n.attrs.get("href") or "", re.I)
+        ))
+        if content == labels:
+            content = None
+    if content is None and not embedded:
         raise SourceError("parse", "正文容器无可提取文本，可能仅含图片或附件")
     title = next((n.attrs.get("content") for n in tree.root.walk()
                   if n.tag == "meta" and n.attrs.get("name", "").lower() == "articletitle"), None)
@@ -98,9 +143,22 @@ def parse_article(data: bytes, item: CollectedNotice, source: SourceConfig) -> C
                         if has_class(n, {"arti_title", "Article_Title"}) and not has_class(n, source.content_classes)), None)
         title = heading.text() if heading else None
     metadata = {**item.metadata, "detail_status": "success", "detail_error": {}}
+    metadata["body_source"] = "html"
+    metadata["partial"] = False
     metadata["attachments"] = [url for n in body.walk() if n.tag == "a" and n.attrs.get("href")
         if (url := canonical_url(urljoin(item.url, n.attrs["href"]))) and urlsplit(url).netloc == urlsplit(item.url).netloc
         and re.search(r"\.(pdf|docx?|xlsx?|zip|rar|pptx?)$", urlsplit(url).path, re.I)]
+    metadata["attachments"] = list(dict.fromkeys(embedded + metadata["attachments"]))[:24]
+    if content is None:
+        metadata["body_source"] = "pdf"
+        try:
+            if client is None:
+                raise SourceError("pdf", "正文在内嵌 PDF 中，请查看附件")
+            content, partial = embedded_text(client.get(embedded[0], source))
+            metadata["partial"] = partial or len(embedded) > 1
+        except Exception as exc:
+            error = exc if isinstance(exc, SourceError) else SourceError("pdf", "无法读取内嵌 PDF，请查看附件")
+            metadata.update(detail_status="failed", detail_error=dict(category=error.category, summary=error.summary))
     # Only metadata that explicitly identifies publication time can replace the list date.
     raw_date = next((n.attrs.get("content") for n in tree.root.walk()
                      if n.tag == "meta" and n.attrs.get("name", "").lower() == "publishtime"), None)
@@ -121,7 +179,7 @@ class DirectWebPlusCollector:
         result = []
         for item in items:
             try:
-                result.append(parse_article(self.client.get(item.url, source), item, source))
+                result.append(parse_article(self.client.get(item.url, source), item, source, client=self.client))
             except SourceError as exc:
                 # A failed detail must not discard a valid list entry, or erase an existing body.
                 result.append(replace(item, metadata={**item.metadata, "detail_status": "failed",

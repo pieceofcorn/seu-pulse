@@ -42,7 +42,8 @@ class PulseService:
         if source_id is not None and source_id not in {s.id for s in self.config.sources}:
             raise ValueError(f"未知来源标识: {source_id}")
 
-    def fetch_notices(self, *, source_ids: list[str] | None = None) -> FetchResult:
+    def fetch_notices(self, *, source_ids: list[str] | None = None,
+                      per_source_run: bool = False) -> FetchResult:
         if self.read_only:
             raise ValueError("只读服务不允许采集或写入")
         if source_ids is not None:
@@ -55,7 +56,8 @@ class PulseService:
             if source.collector not in self.collectors:
                 raise ValueError(f"未配置采集器: {source.collector}")
         result = FetchResult(str(uuid.uuid4()), iso_utc(self.clock()))
-        self.storage.start_run(result)
+        if not per_source_run:
+            self.storage.start_run(result)
         for source in selected:
             now = self.clock()
             row = SourceResult(source.id, "success", iso_utc(now))
@@ -73,6 +75,8 @@ class PulseService:
                 except Exception as exc:
                     row.status = "failed"
                     row.error_category = exc.category if isinstance(exc, SourceError) else "parse_or_adapter"
+                    if row.error_category == "exit_skipped":
+                        row.status = "skipped"
                     row.error_summary = exc.summary if isinstance(exc, SourceError) else f"采集或模型转换失败: {type(exc).__name__}"
                     converted = []
             # Storage errors propagate; each successful source commits independently.
@@ -81,10 +85,17 @@ class PulseService:
                     outcome = self.storage.upsert(identity, notice)
                     setattr(row, outcome, getattr(row, outcome) + 1)
                 row.finished_at = iso_utc(self.clock())
-                self.storage.record_source(result.run_id, row)
+                # 退出时宿主可能随时结束进程。每个已处理栏目与其运行记录一起提交，
+                # 不在等待下一次网络请求时留下未结束的运行记录。
+                run_id = result.run_id
+                if per_source_run:
+                    run_id = str(uuid.uuid4())
+                    self.storage.record_completed_run(run_id, row)
+                self.storage.record_source(run_id, row)
             result.sources.append(row)
         result.finished_at = iso_utc(self.clock())
-        self.storage.finish_run(result)
+        if not per_source_run:
+            self.storage.finish_run(result)
         return result
 
     def list_notices(self, *, source_id: str | None = None, since: datetime | None = None,

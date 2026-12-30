@@ -2,17 +2,18 @@
 
 import json
 import os
-import signal
+import threading
 import sys
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .collectors import HttpClient
+from .collectors import HttpClient, SourceError
 from .config import load_config
 from .models import convert_notice, digest, utcnow
 from .profile import expired, consolidate, decide, load_profile, local_nodes
@@ -20,15 +21,36 @@ from .service import PulseService
 from .webpages import DATE, parse_direct_list
 
 
+# 退出时给 SQLite 提交和向宿主返回结果预留时间。所有主机共用一次预算。
+EXIT_FETCH_SECONDS = 3.0
+
+
 class ExitLists:
     """Only discover new links at quit. Full bodies are fetched next session."""
 
-    def __init__(self, service):
+    def __init__(self, service, deadline):
         self.service = service
         self.client = HttpClient()
+        self.deadline = deadline
 
     def collect(self, source):
-        items = parse_direct_list(self.client.get(source.url, source), source)
+        if source.collector != "webplus" or monotonic() >= self.deadline:
+            raise SourceError("exit_skipped", "退出时只在剩余时间内检查公开通知列表")
+        # 仅网络和解析在临时线程中执行。超时后的迟到结果绝不访问数据库。
+        result = Future()
+        client = self.client
+
+        def read_list():
+            try:
+                result.set_result(parse_direct_list(client.get(source.url, source), source))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        threading.Thread(target=read_list, daemon=True).start()
+        try:
+            items = result.result(timeout=max(0, self.deadline - monotonic()))
+        except FutureTimeout as exc:
+            raise SourceError("exit_timeout", "列表读取超过退出时限，下次打开时继续") from exc
         return [
             item
             for item in items
@@ -55,9 +77,6 @@ LOCAL = ZoneInfo("Asia/Shanghai")
 
 
 def process_one(service, preferences, client=None):
-    from .information_agent import analyze
-    from .model_client import DeepSeekClient, ModelError
-
     db = service.storage.connection
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -73,6 +92,9 @@ def process_one(service, preferences, client=None):
         )
     status, result, error, trace = "missing_content", None, None, {}
     if n.content:
+        from .information_agent import analyze
+        from .model_client import DeepSeekClient, ModelError
+
         client = client or DeepSeekClient()
         try:
             result = analyze(n, preferences, client, trace=trace)
@@ -102,7 +124,7 @@ def process_one(service, preferences, client=None):
     )
     folder = Path("data/logs")
     folder.mkdir(parents=True, exist_ok=True)
-    with (folder / "agent.jsonl").open("a") as log:
+    with (folder / "agent.jsonl").open("a", encoding="utf-8") as log:
         print(json.dumps(trace), file=log)
     return {"processed": True, "status": status, "error": error}
 
@@ -151,10 +173,11 @@ def feed(service, focus, blocked, now=None, profile=None):
             state = "stale"
         result = json.loads(row["result"]) if state == "valid" else {}
         matches = [w for w in focus if w.casefold() in text]
+        meta = json.loads(row["metadata"])
         if result.get("preferences_hash") == digest(focus):
             matches = list(dict.fromkeys(matches + result["matches"]))
         items = result.get("matters", [])
-        if profile and not items:
+        if not items and (profile or state in ("new", "legacy", "failed", "claimed", "missing_content")):
             nodes = local_nodes(row["content"] or row["summary"] or "")
             if nodes:
                 items = [
@@ -179,6 +202,10 @@ def feed(service, focus, blocked, now=None, profile=None):
                 url=row["url"],
                 source=row["source_id"],
                 content=row["content"] or row["summary"],
+                body_source=meta.get("body_source"),
+                partial=bool(meta.get("partial")),
+                detail_warning=(meta.get("detail_error") or {}).get("summary"),
+                attachments=meta.get("attachments", []),
                 status=state,
                 error=row["error"],
                 published=published,
@@ -197,13 +224,11 @@ def feed(service, focus, blocked, now=None, profile=None):
         )
         if profile:
             item = output[-1]
-            meta = json.loads(row["metadata"])
             item.update(
                 changed_at=row["changed_at"],
                 body=bool(row["content"]),
                 first_seen=row["first_seen_at"],
                 version=row["content_hash"],
-                attachments=meta.get("attachments", []),
                 revision_count=row["revision_count"],
             )
             decide(
@@ -226,7 +251,7 @@ def words(value):
     return value
 
 
-def dispatch(service, req):
+def dispatch(service, req, *, exit_deadline=None):
     op = req["op"]
     if op == "scope":
         from .knowledge import Scope
@@ -255,7 +280,7 @@ def dispatch(service, req):
                     401: "密钥无效",
                     402: "账户余额不足",
                     429: "请求过于频繁",
-                }.get(status, "DeepSeek 请求失败，请检查密钥、网络和模型响应")
+                }.get(status, "模型请求失败，请检查密钥、网络和模型响应")
             }
     if op == "profile":
         from .chat import preferences
@@ -269,7 +294,10 @@ def dispatch(service, req):
     focus = words(req.get("focus", []))
     if op == "collect":
         if req.get("closing"):
-            service.collectors["webplus"] = ExitLists(service)
+            deadline = exit_deadline if exit_deadline is not None else monotonic() + EXIT_FETCH_SECONDS
+            lists = ExitLists(service, deadline)
+            service.collectors = {kind: lists for kind in service.collectors}
+            return service.fetch_notices(per_source_run=True).to_dict()["totals"]
         return service.fetch_notices().to_dict()["totals"]
     if op == "next":
         if req.get("closing"):
@@ -290,7 +318,7 @@ def dispatch(service, req):
                 return review(service, rows, profile, req)
             except Exception:
                 return {
-                    "error": "重选未完成，请检查已确认画像、本地检索权限和 DeepSeek 连接。已完成批次可以复用。"
+                    "error": "重选未完成，请检查已确认画像、本地检索权限和 模型连接。已完成批次可以复用。"
                 }
         if profile:
             apply_review(rows, profile, req)
@@ -328,6 +356,7 @@ def dispatch(service, req):
 
 def collect_hosts(cfg, req):
     """One sequential, rate-limited collector per host and one DB connection per thread."""
+    exit_deadline = monotonic() + EXIT_FETCH_SECONDS if req.get("closing") else None
     hosts = {}
     for source in cfg.sources:
         if source.enabled:
@@ -335,7 +364,7 @@ def collect_hosts(cfg, req):
 
     def collect(group):
         with PulseService(replace(cfg, sources=tuple(group))) as service:
-            return dispatch(service, req)
+            return dispatch(service, req, exit_deadline=exit_deadline)
 
     totals = Counter()
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -344,21 +373,94 @@ def collect_hosts(cfg, req):
     return dict(totals)
 
 
+def watch_parent():
+    if os.name == "nt":
+        # Windows 下阻塞式 os.read 会一直持有 CRT 的 stdin 锁，
+        # 导致 NumPy 原生模块加载时等待该锁。直接检查管道，不占用 CRT。
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+        import time
+
+        peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+        peek.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                         wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID)
+        peek.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(0)
+        while peek(handle, None, 0, None, None, None):
+            time.sleep(0.25)
+        os._exit(125)
+    elif not os.read(0, 1):
+        os._exit(125)
+
+
 def main():
-    req = json.loads(sys.stdin.readline())
-    if req["op"] in ("next", "chat", "review") and req.get("apiKey"):
-        os.environ["DEEPSEEK_API_KEY"] = req.pop("apiKey")
+    req = json.loads(sys.stdin.buffer.readline().decode("utf-8-sig"))
     # Keep stdin open as a liveness signal across the Windows/WSL boundary.
     if req.get("watch"):
-        import threading
+        threading.Thread(target=watch_parent, daemon=True).start()
+    seconds = 6 if req.get("closing") else 540 if req["op"] == "collect" else 195
+    deadline = threading.Timer(seconds, os._exit, args=(124,))
+    deadline.daemon = True
+    deadline.start()
+    try:
+        result = run_request(req)
+        sys.stdout.buffer.write(
+            (json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8")
+        )
+        sys.stdout.buffer.flush()
+    finally:
+        deadline.cancel()
+    if req.get("watch"):
+        os._exit(0)
 
-        def watch():
-            if not os.read(0, 1):
-                os._exit(125)
 
-        threading.Thread(target=watch, daemon=True).start()
-    signal.alarm(28 if req.get("closing") else 540 if req["op"] == "collect" else 195)
+def run_request(req):
+    if req["op"] not in ("next", "chat", "review"):
+        return _run_request(req)
+    from .model_settings import ModelSettings, settings
+    req = dict(req)
+    raw = req.pop("modelConfig", None)
+    cfg = ModelSettings.parse(raw, req.pop("modelKey", None) if raw else req.pop("apiKey", None))
+    if not cfg.native and not cfg.key:
+        raise ValueError("请先保存当前服务的密钥")
+    token = settings.set(cfg)
+    try:
+        return _run_request(req)
+    finally:
+        settings.reset(token)
+
+
+def _run_request(req):
     cfg = load_config("config.toml")
+    if req["op"] == "prepareStorage":
+        from .portable import prepare
+        return prepare(req["storageKey"], req.get("previous"))
+    if "storageKey" in req:
+        from .portable import activate
+        cfg = replace(cfg, database=activate(req["storageKey"]))
+    if req["op"] == "health":
+        from importlib import import_module
+        from importlib.util import find_spec
+
+        def check(*modules):
+            try:
+                for name in modules:
+                    import_module(name)
+            except Exception:
+                return False
+            return True
+
+        return {
+            "protocol": 1,
+            "python": ".".join(map(str, sys.version_info[:3])),
+            "ai": check("seu_pulse.model_client", "seu_pulse.campus_agent"),
+            "pdf": check("pypdfium2"),
+            "office": check("lxml.etree"),
+            "ocr": "absent" if find_spec("rapidocr_onnxruntime") is None else (
+                "ready" if check("rapidocr_onnxruntime", "PIL.Image") else "broken"
+            ),
+        }
     if req["op"] == "collect":
         cfg = replace(
             cfg,
@@ -379,9 +481,7 @@ def main():
             and req["op"] in ("chat", "profile", "scope", "review"),
         ) as service:
             result = dispatch(service, req)
-    print(json.dumps(result, ensure_ascii=False), flush=True)
-    if req.get("watch"):
-        os._exit(0)
+    return result
 
 
 if __name__ == "__main__":

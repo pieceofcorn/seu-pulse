@@ -139,6 +139,11 @@ class Storage:
         with self.connection:
             self.connection.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (result.finished_at, result.run_id))
 
+    def record_completed_run(self, run_id: str, row: SourceResult):
+        """由调用方与通知变更、栏目记录在同一个事务中提交。"""
+        self.connection.execute("INSERT INTO runs (run_id, started_at, finished_at) VALUES (?, ?, ?)",
+                                (run_id, row.started_at, row.finished_at))
+
     def record_source(self, run_id: str, result: SourceResult):
         values = {"run_id": run_id, **asdict(result)}
         self.connection.execute(

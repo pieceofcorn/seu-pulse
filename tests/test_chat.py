@@ -15,7 +15,7 @@ class ChatTests(unittest.TestCase):
                     preferences({"key": key, "value": "test"}, path)
             preferences({"key": "major", "value": "数学"}, path)
             self.assertEqual(
-                json.loads(path.read_text()),
+                json.loads(path.read_bytes()),
                 {"education": {"major": "数学"}, "rules": ["fixed"]},
             )
 
@@ -35,7 +35,7 @@ class ChatTests(unittest.TestCase):
             self.assertEqual(old, path.read_bytes())
             self.assertFalse(row("具身智能", profile=PROFILE)["important"])
             preferences(change, path, revision=proposal["revision"])
-            profile = json.loads(path.read_text())
+            profile = json.loads(path.read_bytes())
             self.assertTrue(row("具身智能", profile=profile)["important"])
             with self.assertRaises(ValueError):
                 preferences(
@@ -47,7 +47,7 @@ class ChatTests(unittest.TestCase):
                 [dict(key="medium", group="机器人", op="move", value="机器人")], path
             )
             self.assertFalse(
-                row("具身智能", profile=json.loads(path.read_text()))["important"]
+                row("具身智能", profile=json.loads(path.read_bytes()))["important"]
             )
             before = path.read_bytes()
             with self.assertRaises(ValueError):

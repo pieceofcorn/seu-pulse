@@ -17,6 +17,8 @@ from pydantic_ai.messages import TextPart, ToolCallPart
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.openai import OpenAIProvider
+from .model_settings import settings
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.usage import RunUsage, UsageLimits
 
@@ -39,8 +41,12 @@ def validate_api_key(key):
 
 
 def load_api_key(env_file=".env"):
+    cfg = settings.get()
+    if cfg.key is not None or not cfg.native:
+        return validate_api_key(cfg.key)
     key = os.environ.get("DEEPSEEK_API_KEY")
-    if key is None and env_file is not None:
+    # POSIX mode bits do not describe Windows ACLs. Native Windows uses SecretStorage or the environment.
+    if key is None and env_file is not None and os.name != "nt":
         path = Path(env_file)
         try:
             info = path.lstat()
@@ -113,7 +119,10 @@ class DeepSeekClient:
                  agent_model=None, http_transport=None):
         self._api_key = api_key
         self.env_file, self.timeout, self.max_tokens = env_file, timeout, max_tokens
-        self.model, self.provider = "deepseek-flash", "deepseek"
+        self.config = settings.get()
+        self.endpoint = self.config.url + "/chat/completions"
+        self.model = self.config.model
+        self.provider = "deepseek" if self.config.native else "openai-compatible"
         self.framework_version = version("pydantic-ai-slim")
         self.agent_model, self.http_transport = agent_model, http_transport
         self.last_outputs = []
@@ -173,7 +182,7 @@ class DeepSeekClient:
             tools=tool_run.tools() if tool_run is not None else (),
             model_settings={"max_tokens": self.max_tokens,
                             "timeout": tool_run.limits.request_timeout if tool_run else self.timeout, "max_retries": 0,
-                            "extra_body": {"thinking": {"type": "disabled"}}},
+                            **self.config.options},
         )
 
         @agent.output_validator
@@ -222,15 +231,16 @@ class DeepSeekClient:
         async with httpx2.AsyncClient(
             timeout=tool_run.limits.request_timeout if tool_run else self.timeout,
             follow_redirects=False, transport=self.http_transport,
+            **(self.config.transport_options() if self.http_transport is None else {}),
             event_hooks={"response": [self._guard_response]},
         ) as http:
             async with openai.AsyncOpenAI(
-                api_key=key, base_url="https://api.deepseek.com",
+                api_key=key, base_url=self.config.url,
                 timeout=tool_run.limits.request_timeout if tool_run else self.timeout,
                 max_retries=0, http_client=http, organization="", project="",
             ) as sdk:
                 model = OpenAIChatModel(
-                    self.model, provider=DeepSeekProvider(openai_client=sdk),
+                    self.model, provider=(DeepSeekProvider if self.config.native else OpenAIProvider)(openai_client=sdk),
                     profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False))
                 return await self._run_agent(model, messages, context, usage, tool_run)
 

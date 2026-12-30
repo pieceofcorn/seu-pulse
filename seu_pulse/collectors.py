@@ -25,10 +25,19 @@ class SourceError(Exception):
 class PublicRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old, new = urlsplit(req.full_url), urlsplit(newurl)
+        # 教务处 WebPlus 有时把同一文章的 .psp 地址写成 http。只用原站 HTTPS。
+        if (code == 301 and old.scheme == "https" and new.scheme == "http"
+                and old.netloc == new.netloc == "jwc.seu.edu.cn"
+                and re.fullmatch(r"/\d{4}/\d{4}/c\d+a\d+/page\.htm", old.path)
+                and new.path == old.path[:-3] + "psp"
+                and not (old.query or new.query or new.fragment)):
+            raise SourceError("webplus_https", "官网提供了同一文章的 HTTP 地址，仅检查 HTTPS 版本")
+        if old.scheme == "https" and new.scheme == "http" and old.netloc == new.netloc:
+            raise SourceError("access_control", "官网要求切换到不安全的 HTTP，已停止访问")
         if (old.hostname != new.hostname or new.scheme not in {"http", "https"}
                 or new.username or new.password or (old.scheme == "https" and new.scheme != "https")
                 or re.search(r"(?:login|captcha|newids|sso)", new.path, re.I)):
-            raise SourceError("access_control", "拒绝跨站或登录重定向；未尝试绕过访问控制")
+            raise SourceError("access_control", "官网跳转到其他站点或登录页面，未自动跟随")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -92,7 +101,13 @@ class HttpClient:
         delay = robots.crawl_delay(self.USER_AGENT) or 0
         if delay > source.request_interval_seconds:
             self.sleep(delay - source.request_interval_seconds)
-        return self._request(url, source)[0]
+        try:
+            return self._request(url, source)[0]
+        except SourceError as exc:
+            if exc.category != "webplus_https" or not url.endswith("/page.htm"):
+                raise
+            # 再次经过 robots 和限速检查，不采纳任意重定向目标。
+            return self.get(url[:-3] + "psp", source)
 
 
 @dataclass

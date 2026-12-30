@@ -9,7 +9,7 @@ import time
 from dataclasses import replace
 from pydantic import BaseModel, ConfigDict, Field
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from .collectors import HttpClient, SourceError
 from .config import SourceConfig
@@ -95,6 +95,8 @@ class Scope(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     local: bool = True
     online: bool = True
+    internet: bool = False
+    search_url: str = Field(default="", max_length=400)
     discover: bool = True
     cache: bool = True
     websites: list[str] = Field(default_factory=list, max_length=16)
@@ -104,6 +106,10 @@ class Scope(BaseModel):
     def catalog(self, service):
         from .public_web import normalize
 
+        if self.search_url:
+            dest = urlsplit(normalize(self.search_url))
+            if dest.scheme != "https" or dest.query or "#" in self.search_url:
+                raise ValueError("请填写不带参数的 HTTPS 搜索服务地址")
         for url in self.websites:
             normalize(url)
         sources = {
@@ -138,6 +144,7 @@ class Library:
         self.read = {}
         self.ocr = None
         self.requests = 0
+        self.request_limit = 10
         self.hits = 0
 
     def fetch(self, url, s, age):
@@ -155,7 +162,7 @@ class Library:
             if time.time() - m["fetched"] < age and blob.exists():
                 self.hits += 1
                 return blob.read_bytes(), m
-        if self.requests >= 10:
+        if self.requests >= self.request_limit:
             raise ValueError("已达联网预算")
         self.requests += 1
         data = self.http.get(url, s)
@@ -306,13 +313,22 @@ class Library:
         import pypdfium2 as pdf
 
         pages = []
+        needs_ocr = False
         with pdf.PdfDocument(raw) as doc:
             for i in range(min(10, len(doc))):
                 page = doc[i]
                 text = page.get_textpage().get_text_range()
                 method = "PDF"
                 if len(text.strip()) < 24:
-                    from rapidocr_onnxruntime import RapidOCR
+                    try:
+                        from rapidocr_onnxruntime import RapidOCR
+                    except (ImportError, OSError):
+                        needs_ocr = True
+                        pages.append(
+                            {"page": i + 1, "method": method, "text": clean(text)}
+                        )
+                        page.close()
+                        continue
 
                     if self.ocr is None:
                         self.ocr = RapidOCR(
@@ -338,7 +354,10 @@ class Library:
                     method = "OCR"
                 pages.append({"page": i + 1, "method": method, "text": clean(text)})
                 page.close()
-            return {"pages": pages, "truncated": len(doc) > 10}
+            result = {"pages": pages, "truncated": len(doc) > 10}
+            if needs_ocr:
+                result["warning"] = "扫描页可能缺字。请安装或检查 OCR 扩展后重试。"
+            return result
 
     def article(self, d):
         s = self.sources[d["source"]]
@@ -350,32 +369,28 @@ class Library:
         if not body:
             raise ValueError("未找到公开正文")
         pages = [{"page": 0, "method": "网页", "text": clean(body.text())}]
-        pdf = next(
-            (
-                n.attrs.get("pdfsrc") or n.attrs.get("href")
-                for n in body.walk()
-                if re.fullmatch(
-                    r"/_upload/[\w./-]+\.pdf",
-                    n.attrs.get("pdfsrc") or n.attrs.get("href") or "",
-                    re.I,
-                )
-            ),
-            None,
-        )
         from .public_web import attachment_urls
 
         d["attachments"] = attachment_urls(body.walk(), d["url"])
+        pdf = next((u for u in d["attachments"] if urlsplit(u).scheme == "https"
+                    and urlsplit(u).netloc == urlsplit(s.url).netloc
+                    and re.fullmatch(r"/_upload/[\w./-]+\.pdf", urlsplit(u).path, re.I)), None)
+        labels = clean(" ".join(n.text() for n in body.walk() if n.tag == "a"))
+        if d["attachments"] and labels == pages[0]["text"]:
+            pages[0]["text"] = ""
         if pdf:
-            if self.requests >= 10:
-                raise ValueError("已达联网预算")
-            self.requests += 1
-            address = urljoin(d["url"], pdf)
+            address = pdf
             try:
+                if self.requests >= self.request_limit:
+                    raise ValueError("已达联网预算")
+                self.requests += 1
                 parsed = self.pdf(self.http.get(address, s))
             except Exception:
                 d["warning"] = "首份 PDF 读取失败，可按附件编号重试"
             else:
                 pages.extend(parsed["pages"])
+                if parsed.get("warning"):
+                    d["warning"] = parsed["warning"]
                 d.update(pdf=address, truncated=parsed["truncated"])
         d["fetched"] = meta["fetched"]
         result = {
@@ -387,6 +402,7 @@ class Library:
             "truncated": d.get("truncated", False),
             "pages": pages if self.scope.cache else pages[:1],
             "attachments": d["attachments"],
+            "warning": d.get("warning"),
         }
         store(
             self.root / "documents" / (s.id + "-" + meta["hash"] + ".json"),
@@ -406,7 +422,10 @@ class Library:
             )
         pages = []
         for page in d["pages"]:
-            text = page["text"]
+            text = page["text"].strip()
+            if not page["page"] and d.get("attachments") and re.fullmatch(
+                    r"[^。！？\n]{1,200}\.(?:pdf|docx?|xlsx?|pptx?)", text, re.I):
+                continue
             if not text:
                 continue
             idx = max(0, text.find(focus) - 500) if focus else 0
@@ -422,6 +441,7 @@ class Library:
             "ref": ref,
             "title": d["title"],
             "kind": d.get("kind", "官网"),
+            "warning": d.get("warning"),
             "fetched": d.get("fetched"),
             "pages": pages,
             "truncated": d.get("truncated", False),
@@ -435,9 +455,9 @@ def excerpts(shown, question):
     for page in shown:
         text = page["text"]
         for match in re.finditer(r"[^。！？]+[。！？]?", text):
-            line = match.group()
+            line = match.group().strip()
             score = sum(token in line for token in query)
-            if not score:
+            if not score or not line:
                 continue
             score += sum(
                 2

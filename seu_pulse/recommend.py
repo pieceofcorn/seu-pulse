@@ -4,7 +4,6 @@ import json
 import re
 from pathlib import Path
 from time import monotonic
-from .knowledge import Scope, clean, store
 from .models import digest
 
 PATH = Path("data/runtime/recommendations.json")
@@ -52,8 +51,11 @@ def apply_review(rows, profile, req, path=PATH):
 
 
 def classify(api, profile, batch):
+    from .knowledge import clean
+    from .model_client import settings
+
     result = api.chat.completions.create(
-        model="deepseek-flash",
+        model=settings.get().model,
         messages=[
             {
                 "role": "system",
@@ -81,7 +83,7 @@ def classify(api, profile, batch):
             },
         ],
         response_format={"type": "json_object"},
-        extra_body={"thinking": {"type": "disabled"}},
+        **settings.get().options,
         max_tokens=3000,
         timeout=45,
     )
@@ -91,6 +93,8 @@ def classify(api, profile, batch):
 def review(service, rows, profile, req, path=PATH, client=None):
     if req.get("confirmed") is not True or not profile:
         raise ValueError("请确认授权并先保存个人偏好")
+    from .knowledge import Scope, store
+
     scope = Scope.model_validate(req.get("scope", {}))
     if not scope.local:
         raise ValueError("本地通知检索已关闭")
@@ -107,10 +111,12 @@ def review(service, rows, profile, req, path=PATH, client=None):
 
     if client is None:
         from openai import OpenAI
-        from .model_client import load_api_key
+        from .model_client import load_api_key, settings
+        import httpx2
 
         client = OpenAI(
-            api_key=load_api_key(), base_url="https://api.deepseek.com", max_retries=0
+            api_key=load_api_key(), base_url=settings.get().url, max_retries=0,
+            http_client=httpx2.Client(**settings.get().transport_options(), follow_redirects=False, timeout=45), organization="", project=""
         )
     else:
         client = nullcontext(client)

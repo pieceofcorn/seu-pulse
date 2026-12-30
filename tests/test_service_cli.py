@@ -133,7 +133,7 @@ class ConfigCliTests(unittest.TestCase):
                 json.loads(output.getvalue())
             output_path = root / "export.json"
             self.assertEqual(main(["--config", str(config_path), "export", "--output", str(output_path)]), 0)
-            self.assertEqual(json.loads(output_path.read_text())["schema_version"], "1")
+            self.assertEqual(json.loads(output_path.read_bytes())["schema_version"], "1")
             with redirect_stderr(StringIO()):
                 self.assertEqual(main(["--config", str(config_path), "fetch", "--source", "missing"]), 2)
                 self.assertEqual(main(["--config", str(config_path), "list", "--limit", "0"]), 2)

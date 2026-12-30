@@ -195,6 +195,25 @@ class Assistant(TestCase):
             Turn(MagicMock(), {"question": "查网址"}).permitted("search_web")
         )
 
+    def test_external_homepage_is_visible_but_not_granted(self):
+        url = "https://cs.seu.edu.cn/example/main.htm"
+        turn = Turn(MagicMock(), {"question": "老师个人主页", "approvedPages": [url]})
+        ref = next(iter(turn.web.allowed))
+        headers = Message()
+        headers["Content-Type"] = "text/html"
+        html = ('<meta charset="utf-8">' + '<a href="/menu">导航</a>' * 80
+                + '<a href="https://example.github.io/"><b>个人主页</b></a>'
+                + '<a href="https://example.org/?token=abc">个人主页</a>'
+                + '<a href="javascript:void(0)">个人主页</a>'
+                + '<a href="https://example.net/">其他链接</a>')
+        with patch.object(turn.web, "get", return_value=(url, headers, html.encode())) as get:
+            doc = turn.execute("read_webpage", {"ref":ref})
+            site = doc["external_homepages"]
+            self.assertEqual([x["url"] for x in site], ["https://example.github.io/"])
+            self.assertNotIn(site[0]["url"], turn.web.allowed.values())
+            self.assertEqual(turn.finish("介绍")["sources"][0]["external_homepages"], site)
+            get.assert_called_once_with(url)
+
     def test_university_access(self):
         t = Turn(MagicMock(), {"question": "查建筑学院"})
         self.assertTrue(t.permitted("search_web"))

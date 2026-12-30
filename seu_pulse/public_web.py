@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import http.client
+import json
 import ipaddress
 import re
 import socket
 import time
-from urllib.parse import urlsplit, urljoin, urlunsplit, quote
+from urllib.parse import urlsplit, urljoin, urlunsplit, quote, urlencode
 from urllib.robotparser import RobotFileParser
 
 from .collectors import HttpClient, HtmlTree, SourceError
@@ -52,7 +53,7 @@ def normalize(url):
     )
 
 
-def public_ip(host, port):
+def _public_ips(host, port):
     ips = [
         ipaddress.ip_address(r[4][0])
         for r in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -75,18 +76,44 @@ def public_ip(host, port):
 
     if not ips or not all(permitted(ip) for ip in ips):
         raise ValueError("仅允许公网网站")
-    return str(min(ips, key=lambda ip: ip.version))
+    return list(dict.fromkeys(str(ip) for ip in sorted(ips, key=lambda ip: ip.version)))
+
+
+def public_ip(host, port):
+    return _public_ips(host, port)[0]
+
+
+def _connect(addresses, port, timeout, source_address=None):
+    # Only retry TCP connection setup, never a sent request or a failed TLS check.
+    deadline = time.monotonic() + timeout
+    candidates = addresses[:3]
+    for i, addr in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("连接超时")
+        try:
+            sock = socket.create_connection(
+                (addr, port), remaining / (len(candidates) - i), source_address
+            )
+        except PermissionError:
+            raise
+        except OSError:
+            if i + 1 == len(candidates):
+                raise
+            continue
+        sock.settimeout(timeout)
+        return sock
 
 
 def request(url):
     parts = urlsplit(normalize(url))
     tls = parts.scheme == "https"
-    addr = public_ip(parts.hostname, 443 if tls else 80)
+    addresses = _public_ips(parts.hostname, 443 if tls else 80)
     cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
     conn = cls(parts.hostname, timeout=7)
     # Keep the original hostname for SNI, certificate checks and Host, connect to the validated IP.
-    conn._create_connection = lambda target, *args, **kwargs: socket.create_connection(
-        (addr, target[1]), *args, **kwargs
+    conn._create_connection = lambda target, *args, **kwargs: _connect(
+        addresses, target[1], *args, **kwargs
     )
     try:
         conn.request(
@@ -125,10 +152,40 @@ def attachment_urls(nodes, url):
     return urls[:24]
 
 
+def external_homepages(nodes, source):
+    """保留校内页面明确标出的个人站点，仅展示，不分配读取权限。"""
+    if not urlsplit(source).hostname.endswith(".seu.edu.cn"):
+        return []
+    found = {}
+    for node in nodes:
+        if node.tag != "a" or not node.attrs.get("href"):
+            continue
+        label = " ".join([node.text(), node.attrs.get("title") or "",
+                          node.attrs.get("aria-label") or ""])
+        if not re.search(r"个人(?:主[页頁]|网[站页])|(?:personal|academic)(?:home(?:page)?|website)|homepage",
+                         re.sub(r"\s+", "", label), re.I):
+            continue
+        try:
+            url = normalize(urljoin(source, node.attrs["href"]))
+            dest = urlsplit(url)
+            if (dest.scheme != "https" or dest.query or dest.hostname.endswith(".seu.edu.cn")
+                    or dest.hostname == "seu.edu.cn" or not re.search(r"\.[a-z]{2,}$", dest.hostname)):
+                continue
+        except ValueError:
+            continue
+        found[url] = {"url": url, "title": "个人主页", "status": "仅发现链接，未读取"}
+        if len(found) == 5:
+            break
+    return list(found.values())
+
+
 class PublicWeb:
     def __init__(self, library, urls):
         self.library = library
         self.explicit = False
+        self.internet = library.scope.online and library.scope.internet
+        self.queries = {}
+        self.search_count = 0
         self.allowed = {}
         self.robots = {}
         self.last = {}
@@ -156,7 +213,7 @@ class PublicWeb:
             parts = urlsplit(url)
             if (
                 parts.scheme != "https"
-                or parts.netloc != urlsplit(source.url).netloc
+                or (not self.internet and parts.netloc != urlsplit(source.url).netloc)
                 or not re.search(r"\.(pdf|docx|xlsx|pptx|txt)$", parts.path, re.I)
             ):
                 continue
@@ -165,7 +222,10 @@ class PublicWeb:
                     ref=self.register(url),
                     title=parts.path.split("/")[-1],
                     already_read=bool(
-                        doc.get("pdf") == url and len(doc.get("pages", [])) > 1
+                        doc.get("pdf") == url and any(
+                            p.get("page") and p.get("text", "").strip()
+                            for p in doc.get("pages", [])
+                        )
                     ),
                 )
             )
@@ -205,6 +265,10 @@ class PublicWeb:
                     )
                 if child == url:
                     continue
+            elif self.internet and dest.scheme == "https":
+                if dest.hostname.endswith(".seu.edu.cn") and not self.library.scope.discover:
+                    if dest.netloc != origin.netloc:
+                        continue
             elif (dest.netloc, dest.scheme) != (origin.netloc, origin.scheme):
                 continue
             attachment = bool(
@@ -218,9 +282,15 @@ class PublicWeb:
                 continue
             ref = self.register(child)
             result[ref] = dict(ref=ref, title=label, attachment=attachment)
+            if self.internet:
+                result[ref]["host"] = dest.hostname
             if len(result) >= 800:
                 break
-        return sorted(result.values(), key=lambda x: not x["attachment"])
+        def priority(item):
+            if re.search(r"个人主页|个人网站|home\s*page|personal website", item["title"], re.I):
+                return 0
+            return 1 if item["attachment"] else 2
+        return sorted(result.values(), key=priority)
 
     def discover(self, terms, ref=""):
         terms = [t.strip() for t in terms if t.strip()]
@@ -280,24 +350,90 @@ class PublicWeb:
             raise ValueError("部分入口访问失败，未找到匹配链接")
         return [v for _, v in sorted(hits.values(), key=lambda x: -x[0])[:12]]
 
+    def search(self, terms, question, academic=False):
+        """只向固定检索服务发出本轮用户问题中出现的短词，不接受模型填写的地址。"""
+        if (not self.library.scope.online or not self.internet
+                or (not academic and not self.library.scope.search_url)):
+            raise ValueError("搜索服务未开启")
+        words = list(dict.fromkeys(t.strip() for t in terms if t.strip()))
+        query = " ".join(words)
+        if (not query or len(query) > 96 or len(words) > 6
+                or any(w.casefold() not in question.casefold() for w in words)
+                or not re.fullmatch(r"[\w .+\-·]+", query)
+                or re.search(r"\d{7}|sk-|password|token|密钥|口令|密码", query, re.I)):
+            raise ValueError("仅可使用本轮问题中的公开短关键词，不得发送个人资料、链接或凭据")
+        cache_key = (academic, query.casefold())
+        if cache_key in self.queries:
+            return self.queries[cache_key]
+        if self.search_count >= 4 or self.library.requests >= self.library.request_limit:
+            raise ValueError("本轮搜索预算已用完，请整理已有结果")
+        if academic:
+            url = "https://api.crossref.org/works?" + urlencode({
+                "query.bibliographic": query, "rows": 8, "select": "title,DOI,URL"})
+        else:
+            base = normalize(self.library.scope.search_url).rstrip("/")
+            url = (base if base.endswith("/search") else base + "/search") + "?" + urlencode(
+                {"q": query, "format": "json"})
+        self.search_count += 1
+        self.library.requests += 1
+        status, _, body = request(url)
+        if status != 200:
+            raise SourceError("search", f"检索服务 HTTP {status}，请改用其他来源")
+        try:
+            data = json.loads(body)
+            items = data["message"]["items"] if academic else data["results"]
+            if not isinstance(items, list):
+                raise TypeError
+        except (ValueError, TypeError, KeyError):
+            raise SourceError("search", "检索服务未返回有效 JSON，请检查服务配置") from None
+        found = {}
+        for item in items[:30]:
+            try:
+                address = normalize(item["URL" if academic else "url"])
+                title = item["title"]
+                if isinstance(title, list):
+                    title = title[0]
+                if not isinstance(title, str) or not title.strip() or not address.startswith("https://"):
+                    continue
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            ref = self.register(address)
+            found[ref] = dict(ref=ref, title=clean(title)[:180], url=address, status="仅索引，需读取原文")
+            if len(found) >= 8:
+                break
+        self.queries[cache_key] = list(found.values())
+        return self.queries[cache_key]
+
     def get(self, url):
-        origin = urlsplit(url)
-        base = origin.scheme + "://" + origin.hostname
-        if base not in self.robots:
-            status, _, data = request(base + "/robots.txt")
-            if status not in (200, 404, 410):
-                raise SourceError("robots", "未能确认网站访问许可")
-            robot = RobotFileParser()
-            robot.parse(
-                data.decode(errors="replace").splitlines() if status == 200 else []
-            )
-            self.robots[base] = robot
-            self.last[base] = time.monotonic()
-        robot = self.robots[base]
+        if not self.library.scope.online:
+            raise ValueError("未授权联网")
+        seen = set()
         for _ in range(4):
+            if url in seen:
+                raise ValueError("网页循环跳转")
+            seen.add(url)
+            if self.library.requests >= self.library.request_limit:
+                raise ValueError("已达联网预算")
+            origin = urlsplit(url)
+            base = origin.scheme + "://" + origin.hostname
+            if base not in self.robots:
+                self.library.requests += 1
+                try:
+                    status, _, data = request(base + "/robots.txt")
+                except PermissionError:
+                    raise
+                except OSError as exc:
+                    raise SourceError("robots_network", "无法连接网站检查 robots.txt，尚未请求正文") from exc
+                if status not in (200, 404, 410):
+                    raise SourceError("robots", "未能确认网站访问许可")
+                robot = RobotFileParser()
+                robot.parse(data.decode(errors="replace").splitlines() if status == 200 else [])
+                self.robots[base] = robot
+                self.last[base] = time.monotonic()
+            robot = self.robots[base]
             if not robot.can_fetch(HttpClient.USER_AGENT, url):
                 raise SourceError("robots", "网站禁止抓取")
-            if self.library.requests >= 10:
+            if self.library.requests >= self.library.request_limit:
                 raise ValueError("已达联网预算")
             delay = robot.crawl_delay(HttpClient.USER_AGENT) or 1
             if delay > 10:
@@ -309,7 +445,8 @@ class PublicWeb:
             if status in (301, 302, 303, 307, 308):
                 url = normalize(urljoin(url, headers.get("location", "")))
                 target = urlsplit(url)
-                if (target.scheme, target.hostname) != (origin.scheme, origin.hostname):
+                if ((target.scheme, target.hostname) != (origin.scheme, origin.hostname)
+                        and not (self.internet and target.scheme == "https")):
                     raise SourceError("redirect", "跨站或协议变化需另行授权")
                 continue
             if status != 200:
@@ -364,6 +501,7 @@ class PublicWeb:
                     campus=self.library.scope.discover and not self.explicit,
                 )
                 doc = {
+                    "external_homepages": external_homepages(nodes, url),
                     "pages": [
                         {
                             "page": 0,
@@ -386,5 +524,6 @@ class PublicWeb:
             return
         return {
             **self.library.open(ref, focus),
+            "external_homepages": self.library.docs[ref].get("external_homepages", []) if not self.internet else [],
             "links": self.library.docs[ref]["links"][:60],
         }

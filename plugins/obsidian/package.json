@@ -1,6 +1,6 @@
 {
   "name": "seu-pulse",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "scripts": {
     "build": "tsc --noEmit && esbuild src/main.ts --bundle --platform=node --external:obsidian --format=cjs --outfile=main.js",

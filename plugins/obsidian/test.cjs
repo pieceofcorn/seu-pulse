@@ -195,12 +195,13 @@ test("ordinary message calls chat directly and proposal waits for confirmation",
       },
     };
   };
+  p.settings.allowProfileChanges = true;
   await chat.reply("我想修改兴趣");
   assert.deepEqual(
     calls.map((x) => x[0]),
     ["chat"],
   );
-  assert.equal(calls[0][1].shareProfile, false);
+  assert.equal(calls[0][1].shareProfile, true);
   let copied;
   const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   try {
@@ -225,7 +226,24 @@ test("ordinary message calls chat directly and proposal waits for confirmation",
   assert.equal(calls[1][1].revision, "initial");
   await chat.reply("你好");
   assert.equal(calls.at(-1)[0], "chat");
-  assert.equal(calls.at(-1)[1].history.length, 1);
+  assert.deepEqual(calls.at(-1)[1].history, []);
+  assert.equal("guidance" in calls.at(-1)[1], false);
+  chat.turns = [{ question: "我的问题", answer: "不要带上" }];
+  chat.previous = ["ref"];
+  chat.results = ["notice"];
+  await chat.reply("整理", [], "summary");
+  const summary = calls.at(-1)[1];
+  assert.deepEqual(summary.history, [{ question: "我的问题" }]);
+  assert.equal(summary.summarizePreferences, true);
+  assert.deepEqual(summary.previous, []);
+  await chat.reply("专业改为数学", [], "edit");
+  assert.equal(calls.at(-1)[1].interview, true);
+  assert.deepEqual(calls.at(-1)[1].history, []);
+  await chat.reply("这次只找欧洲项目");
+  assert.equal(calls.at(-1)[1].interview, false);
+  assert.equal(calls.at(-1)[1].summarizePreferences, false);
+  assert.deepEqual(calls.at(-1)[1].previous, ["ref"]);
+  assert.deepEqual(calls.at(-1)[1].history, [{ question: "我的问题", answer: "不要带上" }]);
   assert.equal(p.settings.scope.discover, true);
   p.settings.scope.discover = false;
   const before = calls.length;
@@ -316,6 +334,74 @@ test("changing scope invalidates old context and responses", async () => {
   assert.match(message, /旧回复已丢弃/);
   for (const field of ["results", "previous", "turns"])
     assert.deepEqual(chat[field], []);
+});
+test("assistant menus keep drafts, context and sharing separate", async () => {
+  const p = new Pulse(), buttons = {}, menus = [];
+  let chat, draft, saved;
+  p.loadData = async () => ({ root: "test" });
+  p.saveData = async (data) => { saved = data; };
+  p.app = { workspace: { on() {}, onLayoutReady() {}, getLeavesOfType: () => [{ view: chat }] } };
+  for (const k of ["addCommand", "addRibbonIcon", "registerEvent", "addSettingTab"])
+    p[k] = () => {};
+  p.registerView = (type, make) => {
+    if (type === "seu-pulse-chat") chat = make({});
+  };
+  await p.onload();
+  class Element {
+    addClass() {}
+    addEventListener() {}
+    setAttribute() {}
+    setText(text) { this.text = text; }
+    empty() { this.cleared = true; }
+    focus() {}
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    createDiv() { return new Element(); }
+    createEl(tag, props = {}) {
+      const el = new Element();
+      if (tag === "summary") menus.push(props.text);
+      if (tag === "button") buttons[props.text] = el;
+      if (tag === "textarea" && !draft) draft = el;
+      return el;
+    }
+  }
+  chat.contentEl = new Element();
+  await chat.onOpen();
+  assert.deepEqual(menus, ["个人画像", "通知管理", "对话管理"]);
+  assert.equal(buttons["聊聊偏好"], undefined);
+  draft.value = "帮我查冯磊老师的论文";
+  assert.equal(chat.editButton.text, "允许修改画像 · 关");
+  await buttons["编辑画像"].onclick();
+  assert.equal(buttons["生成修改建议"], undefined);
+  await assert.rejects(p.call("profile", { change: [] }), /允许修改画像/);
+  await chat.editButton.onclick();
+  assert.equal(saved.allowProfileChanges, true);
+  await buttons["编辑画像"].onclick();
+  await buttons["取消"].onclick();
+  assert.equal(draft.value, "帮我查冯磊老师的论文");
+  await chat.editButton.onclick();
+  assert.equal(saved.allowProfileChanges, false);
+  p.settings.scope.search_url = "https://example.org/search";
+  await chat.internetButton.onclick();
+  assert.equal(saved.scope.internet, true);
+  assert.equal(chat.internetButton.text, "允许访问外网 · 开");
+  await chat.internetButton.onclick();
+  assert.equal(saved.scope.internet, false);
+  assert.equal(saved.scope.online, true);
+  assert.equal(saved.scope.search_url, "https://example.org/search");
+  let request;
+  p.call = async (_, req) => { request = req; return { error: "test" }; };
+  await chat.reply("按我的兴趣推荐活动");
+  assert.equal(request.shareProfile, true);
+  assert.equal(request.allowProfileChanges, false);
+  chat.turns = [{ question: "旧问题", answer: "旧回答" }];
+  await buttons["清空上下文"].onclick();
+  assert.deepEqual(chat.turns, []);
+  assert.equal(chat.history.cleared, undefined);
+  assert.equal(draft.value, "帮我查冯磊老师的论文");
+  await buttons["新对话"].onclick();
+  assert.equal(chat.history.cleared, true);
+  assert.equal(draft.value, "");
 });
 test("approved page extraction and isolated Markdown output", async () => {
   assert.deepEqual(pageLinks("请读 https://example.org/p#abc，整理。"), [

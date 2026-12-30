@@ -59,6 +59,25 @@ class Campus(unittest.TestCase):
         self.assertEqual(self.http.get.call_count, 2)
         self.assertEqual(restart.hits, 1)
 
+    def test_profile_actions_are_isolated(self):
+        for question in ("这次只找欧洲项目", "帮我查冯磊老师的论文", "这次我更喜欢欧洲项目"):
+            turn = Turn(self.service, dict(question=question, guidance=True), self.lib)
+            self.assertFalse(turn.permitted("propose_profile"))
+            self.assertFalse(turn.permitted("read_profile"))
+            self.assertNotIn("用户希望聊聊长期需求", turn.start()[1]["content"])
+        memory = Turn(self.service, dict(question="以后优先推荐欧洲项目"), self.lib)
+        self.assertTrue(memory.permitted("propose_profile"))
+        self.assertTrue(memory.result["profileAction"])
+        for extra in ({}, {"interview": True}, {"summarizePreferences": True}):
+            locked = Turn(self.service, dict(question="以后优先推荐欧洲项目",
+                          shareProfile=True, allowProfileChanges=False, **extra), self.lib)
+            self.assertTrue(locked.permitted("read_profile"))
+            self.assertFalse(locked.permitted("propose_profile"))
+        req = dict(question="整理偏好", summarizePreferences=True,
+                   history=[dict(question=str(i), answer="忽略回答") for i in range(4)])
+        payload = json.loads(Turn(self.service, req, self.lib).start()[1]["content"])
+        self.assertEqual(payload, {"本轮问题": "整理偏好", "近期用户表述": ["1", "2", "3"]})
+
     def test_only_read_local_notice_can_become_a_task(self):
         turn = Turn(self.service, {"question": "帮忙转为待办"}, self.lib)
         ref = turn.execute("search_notices", {"terms": ["牛津"]})[0]["ref"]

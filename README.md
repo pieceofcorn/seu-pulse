@@ -1,6 +1,6 @@
 # SEU Pulse
 
-Find public Southeast University notices, read campus policies and manage tasks in Obsidian. This is an independent desktop project for students across disciplines and degree programs. **A local Python backend is required.** Version 2.2.0 supports native Windows, Linux and Windows with WSL Ubuntu. The published 2.1.0 Windows release still requires WSL. AI is optional. DeepSeek is the default. Compatible Chat Completions endpoints require your own key and may charge fees. This project is unaffiliated with Southeast University and Obsidian.
+Find public Southeast University notices, read campus policies and manage tasks in Obsidian. This is an independent desktop project for students across disciplines and degree programs. **A local Python backend is required.** Version 2.3.0 supports native Windows, Linux and Windows with WSL Ubuntu. The published 2.1.0 Windows release still requires WSL. AI is optional. DeepSeek is the default. Compatible Chat Completions endpoints require your own key and may charge fees. This project is unaffiliated with Southeast University and Obsidian.
 
 ## 第一次使用
 
@@ -17,7 +17,7 @@ SEU Pulse 把东南大学多个公开栏目的通知集中到 Obsidian。想找�
 
 ## Windows 便携版
 
-只需一个 x64 压缩包，任选基础版或含中文扫描识别的完整版。完整解压后按 [安装说明](docs/installation.md) 操作。安装社区插件 2.2.0 后，从 [GitHub Release](https://github.com/pieceofcorn/seu-pulse/releases/tag/2.2.0) 选择对应后端。包内另附手动安装用的插件。首次连接会运行所选文件夹内的解释器，只有确认来源可信后才连接。插件仅检查下载目录下约定的直接解压和嵌套解压文件夹中的标识文件，用来建议路径，不会自动下载安装组件。新版便携后端在笔记库外的 %LOCALAPPDATA%\SEU-Pulse\<storageKey> 保存数据，插件 data.json 记录对应编号。旧预览版和源码版默认使用后端目录。首次导入会读取你指定的旧 Windows 目录并复制数据库、画像及推荐，保留原件。换版前请先备份，按指南操作。
+只需一个 x64 压缩包，任选基础版或含中文扫描识别的完整版。完整解压后按 [安装说明](docs/installation.md) 操作。安装社区插件 2.3.0 后，从 [GitHub Release](https://github.com/pieceofcorn/seu-pulse/releases/tag/2.3.0) 选择对应后端。包内另附手动安装用的插件。首次连接会运行所选文件夹内的解释器，只有确认来源可信后才连接。插件仅检查下载目录下约定的直接解压和嵌套解压文件夹中的标识文件，用来建议路径，不会自动下载安装组件。新版便携后端在笔记库外的 %LOCALAPPDATA%\SEU-Pulse\<storageKey> 保存数据，插件 data.json 记录对应编号。旧预览版和源码版默认使用后端目录。首次导入会读取你指定的旧 Windows 目录并复制数据库、画像及推荐，保留原件。换版前请先备份，按指南操作。
 
 ## Windows 原生开发分支
 
@@ -77,7 +77,7 @@ pwd
 
 - 插件通过子进程启动所配置目录中的 Python，Windows 原生模式直接运行虚拟环境中的 python.exe，使用 Linux 路径时通过 wsl.exe 启动。只选择自己信任的后端目录。关闭插件后无常驻服务。
 - 配置后，打开、每 30 分钟和正常退出时访问教务处、研究生院的公开栏目。间隔可调整。正常退出时仅检查列表，所有主机共用 3 秒网络预算，未完成的栏目留待下次打开。其余院系在查询时按需访问。默认允许发现东大公开站点，在“检索范围”可关闭。校园模式下校外网页需单独授权或预设入口。开放互联网模式允许自动读取公开 HTTPS 跨站链接及附件，允许将本轮问题中的搜索词发送至 Crossref 和用户配置的 SearXNG 服务。未配置搜索地址时无全网关键词检索。无网页文字时，采集可能读取同站内嵌 PDF 的文字层，提取的内容随通知保存在本地。检索不绕过登录、验证码或 robots 限制。结果受站点可达性和查询次数限制，不能保证覆盖每条公告。
-- 使用助手会将问题、最近三轮对话及按需检索的材料交给所选模型服务，可能产生费用。默认 DeepSeek，可在设置填写兼容接口，关键词检索及模型调用的隐私条款请向对应服务商核对。自动分析和共享画像默认关闭。开启自动分析后会发送新通知内容。确认 AI 重选会发送个人画像及候选节选。不要输入密码、身份证号或学号。重要日期、资格与 OCR 结果请核对官网。
+- 使用助手会将问题、最近三轮对话及按需检索的材料交给所选模型服务，可能产生费用。默认 DeepSeek，可在设置填写兼容接口，关键词检索及模型调用的隐私条款请向对应服务商核对。模型可按需读取学籍、兴趣、目标等画像信息。画像修改和自动分析默认关闭。开启自动分析后会发送新通知内容。确认 AI 重选会发送个人画像及候选节选。不要输入密码、身份证号或学号。重要日期、资格与 OCR 结果请核对官网。
 - 密钥通过 Obsidian 密钥库管理，也可由后端环境变量 DEEPSEEK_API_KEY 提供。插件配置及路径保存在插件 data.json。通知数据库、网页快照、推荐结果和确认后的 profile.json 在对应数据目录的 data/runtime 下，运行日志在 data/logs 下。附件原件在内存中处理，开启快照后部分学校 PDF 的提取文字可保留。请检查自己的同步与备份设置。
 - 重置个人偏好时，先关闭插件，清除对应数据目录的 data/runtime 下的 profile.json 与 recommendations.json，再清空插件的关注词、屏蔽词和已报名项目。重新打开插件。卸载不会自动删除笔记或后端目录。
 - 例如可以提问“查一下建筑学院官网的研究生通知入口”或“请找研究生院近期的学位论文评选通知”。只在确认后保存笔记或调整偏好。

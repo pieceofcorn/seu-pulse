@@ -61,7 +61,7 @@ const defaults = {
   blocked: "",
   registered: "",
   model: false,
-  shareProfile: false,
+  allowProfileChanges: false,
   firstOpen: true,
 };
 export function modelTarget(raw: string, name: string) {
@@ -266,7 +266,15 @@ export default class Pulse extends Plugin {
     for (const l of this.app.workspace.getLeavesOfType(TASK))
       if (l.view instanceof Tasks) await l.view.refresh();
   }
+  async setChatAccess(patch: Partial<Pick<typeof defaults, "allowProfileChanges" | "scope">>) {
+    await this.saveData({ ...this.settings, ...patch });
+    Object.assign(this.settings, patch);
+    for (const leaf of this.app.workspace.getLeavesOfType(CHAT))
+      if (leaf.view instanceof Chat) leaf.view.resetScope();
+  }
   async call(op: string, extra: Record<string, unknown> = {}): Promise<any> {
+    if (op === "profile" && extra.change && !this.settings.allowProfileChanges)
+      throw Error("请先开启允许修改画像");
     return this.request(this.settings, op, extra);
   }
   connecting = false;
@@ -616,14 +624,11 @@ class ScopeModal extends Modal {
             return pages[0];
           });
         }
-        if (!s.internet || !s.search_url) delete s.search_url;
+        if (!s.search_url) delete s.search_url;
         else if (!/^https:\/\/[a-z0-9.-]+(?:\/[\w./-]*)?$/i.test(s.search_url))
           throw Error("搜索地址需为无参数的 HTTPS 地址");
         await this.refresh(s);
-        await this.pulse.saveData({ ...this.pulse.settings, scope: s });
-        this.pulse.settings.scope = s;
-        for (const l of this.pulse.app.workspace.getLeavesOfType(CHAT))
-          if (l.view instanceof Chat) l.view.resetScope();
+        await this.pulse.setChatAccess({ scope: s });
         this.close();
         new Notice("检索范围已保存");
       },
@@ -773,15 +778,11 @@ class Options extends PluginSettingTab {
         }),
       );
     new Setting(el)
-      .setName("聊天时附上个人画像")
-      .setDesc(
-        "允许发送学籍、兴趣、目标、屏蔽词和已报名项目。默认关闭，关闭后仍可用自然语言提出修改。",
-      )
+      .setName("允许修改画像")
+      .setDesc("模型可按需读取画像。开启后可以提出修改建议，仍需你确认才会保存。")
       .addToggle((t) =>
-        t.setValue(s.shareProfile).onChange(async (v) => {
-          s.shareProfile = v;
-          await p.saveData(s);
-        }),
+        t.setValue(s.allowProfileChanges).onChange((allowProfileChanges) =>
+          p.setChatAccess({ allowProfileChanges })),
       );
     new Setting(el)
       .setName("兴趣方向与重要通知")
@@ -1389,14 +1390,30 @@ class Chat extends Page {
   history!: HTMLElement;
   results: string[] = [];
   previous: string[] = [];
-  guidance = false;
+  editButton?: HTMLButtonElement;
+  internetButton?: HTMLButtonElement;
   scopeEpoch = 0;
-  scopeButton?: HTMLButtonElement;
-  scopeTitle() {
-    return this.p.settings.scope.internet && this.p.settings.scope.online ? "检索范围 · 开放" : "检索范围";
+  get internetEnabled() {
+    const { online, internet } = this.p.settings.scope;
+    return online && !!internet;
+  }
+  syncAccess() {
+    const edit = this.p.settings.allowProfileChanges;
+    this.editButton?.setText("允许修改画像 · " + (edit ? "开" : "关"));
+    this.editButton?.setAttribute("aria-pressed", String(edit));
+    this.internetButton?.setText("允许访问外网 · " + (this.internetEnabled ? "开" : "关"));
+    this.internetButton?.setAttribute("aria-pressed", String(this.internetEnabled));
   }
   resetScope() {
-    this.scopeButton?.setText(this.scopeTitle());
+    this.syncAccess();
+    this.clearContext("权限、范围或模型已更新，后续提问从新上下文开始。");
+  }
+  canEdit() {
+    if (this.p.settings.allowProfileChanges) return true;
+    new Notice("请先在输入框上方开启“允许修改画像”");
+    return false;
+  }
+  clearContext(message?: string) {
     this.scopeEpoch++;
     this.turns = [];
     this.results = [];
@@ -1405,9 +1422,28 @@ class Chat extends Page {
       this.history
         .querySelectorAll<HTMLButtonElement>("button:not(.sp-copy)")
         .forEach((b) => (b.disabled = true));
-      this.guidance = false;
-      this.bubble("检索范围已更新，后续提问从新上下文开始。");
+      if (message) this.bubble(message);
     }
+  }
+  editProfile() {
+    const card = this.bubble("写下长期偏好或学籍变更。生成建议会调用模型，确认后才会保存。");
+    const field = card.createEl("textarea", {
+      placeholder: "例如，以后优先推荐欧洲暑期项目",
+      attr: { rows: "3", "aria-label": "画像修改要求" },
+    });
+    const epoch = this.scopeEpoch;
+    button(card, "生成修改建议", async () => {
+      const text = field.value.trim();
+      if (!text || text.length > 2000) {
+        new Notice("请填写 1 至 2000 字的修改要求");
+        return;
+      }
+      if (epoch !== this.scopeEpoch) return;
+      card.setText("修改要求 · " + text);
+      await this.reply(text, [], "edit");
+    }, true);
+    button(card, "取消", () => card.setText("已取消编辑"));
+    field.focus();
   }
   requestReview() {
     const b = this.bubble(
@@ -1484,7 +1520,6 @@ class Chat extends Page {
     this.history.scrollTop = this.history.scrollHeight;
   }
   turns: { question: string; answer: string }[] = [];
-  shared = false;
   bubble(msg: string, user = false) {
     this.history.querySelector(".sp-welcome")?.remove();
     const b = this.history.createDiv({ cls: user ? "sp-msg sp-me" : "sp-msg" });
@@ -1493,16 +1528,8 @@ class Chat extends Page {
     this.history.scrollTop = this.history.scrollHeight;
     return b;
   }
-  async onOpen() {
-    const el = this.frame("校园助手");
-    el.addClass("sp-chat");
-    this.history = el.createDiv({ cls: "sp-history" });
-    this.history.setAttribute("role", "log");
-    this.history.setAttribute("aria-label", "校园助手对话");
-    const footer = el.createDiv({ cls: "sp-footer" });
-    const actions = footer.createDiv({ cls: "sp-actions" });
-    this.scopeButton = button(actions, this.scopeTitle(), () => new ScopeModal(this.p).open());
-    const menu = section(actions, "画像与偏好");
+  actionMenu(actions: HTMLElement, title: string) {
+    const menu = section(actions, title);
     const tools = menu.createDiv({ cls: "sp-menu" });
     tools.onclick = () => { menu.open = false; };
     menu.onkeydown = (event) => {
@@ -1514,35 +1541,53 @@ class Chat extends Page {
     menu.addEventListener("focusout", (event) => {
       if (!menu.contains(event.relatedTarget as Node | null)) menu.open = false;
     });
-    button(tools, "聊聊偏好", () => {
-      this.guidance = true;
-      this.bubble(
-        "最近有没有一条你希望更早看到的通知？也可以说说哪些消息经常打扰你。",
-      );
+    return tools;
+  }
+  async onOpen() {
+    const el = this.frame("校园助手");
+    const management = el.createDiv({ cls: "sp-actions sp-management" });
+    el.addClass("sp-chat");
+    this.history = el.createDiv({ cls: "sp-history" });
+    this.history.setAttribute("role", "log");
+    this.history.setAttribute("aria-label", "校园助手对话");
+    const footer = el.createDiv({ cls: "sp-footer" });
+    const actions = footer.createDiv({ cls: "sp-actions" });
+    button(actions, "检索范围", () => new ScopeModal(this.p).open());
+    this.editButton = button(actions, "", () =>
+      this.p.setChatAccess({ allowProfileChanges: !this.p.settings.allowProfileChanges }));
+    this.editButton.title = "允许生成画像修改建议，确认后才会保存。关闭不影响按需读取。";
+    this.internetButton = button(actions, "", () => {
+      const scope = { ...this.p.settings.scope, online: true, internet: !this.internetEnabled };
+      return this.p.setChatAccess({ scope });
     });
-    button(tools, "整理对话偏好", () =>
-      this.reply(
-        "请只从我最近的表述中提炼明确的长期偏好，排除临时查询。",
-        [],
-        true,
-      ),
-    );
-    button(tools, "AI 重选重要通知", () => this.requestReview());
-    button(tools, "查看画像", () => this.reply("查看画像"));
-    button(tools, "重要通知规则", () => this.reply("重要通知规则"));
-    button(actions, "清空对话", () => {
-      this.scopeEpoch++;
-      this.turns = [];
-      this.results = [];
-      this.previous = [];
-      this.guidance = false;
+    this.internetButton.title = "开启后允许跨站读取公开 HTTPS 网页和查询论文。关闭后回到校园模式，保留单独授权的网站。";
+    this.syncAccess();
+    const profile = this.actionMenu(management, "个人画像");
+    button(profile, "查看画像", () => this.reply("查看画像"));
+    button(profile, "编辑画像", () => this.canEdit() && this.editProfile());
+    button(profile, "从最近 3 轮提取偏好", () => {
+      if (!this.canEdit()) return;
+      if (!this.turns.length) return new Notice("暂无可整理的对话");
+      return this.reply("请只从我最近的表述中提炼明确的长期偏好，排除临时查询。", [], "summary");
+    });
+    const notices = this.actionMenu(management, "通知管理");
+    button(notices, "AI 重选重要通知", () => this.requestReview());
+    button(notices, "重要通知规则", () => this.reply("重要通知规则"));
+    const conversation = this.actionMenu(management, "对话管理");
+    button(conversation, "新对话", () => {
+      this.clearContext();
       this.history.empty();
+      input.value = "";
       welcome();
+      input.focus();
+    });
+    button(conversation, "清空上下文", () => {
+      this.clearContext("已清空上下文。上方消息仅供查看，不再用于回答。");
       input.focus();
     });
     const bar = footer.createDiv({ cls: "sp-compose" });
     footer.createEl("small", {
-      text: "问题和所查材料将发给模型服务。完整画像默认不共享，修改偏好、创建待办与笔记均需确认。",
+      text: "模型可按需读取画像。问题和所查材料会发送给模型服务。",
     });
     const input = bar.createEl("textarea", {
       placeholder: "问问校园助手…",
@@ -1600,7 +1645,7 @@ class Chat extends Page {
   async reply(
     q: string,
     approvedPages: string[] = [],
-    summarizePreferences = false,
+    profileAction?: "edit" | "summary",
     discoverOnce?: boolean,
   ) {
     const s = this.p.settings;
@@ -1608,14 +1653,16 @@ class Chat extends Page {
       this.bubble("请将问题缩短至 2000 字以内");
       return;
     }
-    if (q === "重要通知规则") {
+    const epoch = this.scopeEpoch;
+    if (!profileAction && q === "重要通知规则") {
       const rules = "重要通知显示尚未处理或发生重要变更的 L0、L1。\n\nL1 · 你确认的高优先级兴趣、关注词、已报名项目及需跟进的结果。\nL2 · 一般兴趣及普通活动。\nL0 · 重要变更或有价值通知临近截止。\nL3 · 静默存档。资格限制、过期、缺正文、重复与屏蔽也会影响结果。\n\n展开通知的“分类与关注原因”可以查看具体依据。确认偏好后可按目标和具体要求重选。最后的截止或活动日期过后会自动退出重要通知。";
       copyMessage(this.bubble(rules), rules);
       return;
     }
-    if (q === "查看画像") {
+    if (!profileAction && q === "查看画像") {
       const profile = await this.p.call("profile"),
         edu = profile.education;
+      if (epoch !== this.scopeEpoch) return;
       const lines = [
         edu.university || "学校未设置",
         ...Object.entries(education).map(
@@ -1642,20 +1689,15 @@ class Chat extends Page {
           ([...profile.registered_projects, ...words(s.registered)].join(
             "、",
           ) || "无"),
-        "聊天附带画像 · " + (s.shareProfile ? "开启" : "关闭"),
+        "允许修改画像 · " + (s.allowProfileChanges ? "开启" : "关闭"),
       );
       const profileText = lines.join("\n");
       copyMessage(this.bubble(profileText), profileText);
       return;
     }
-    if (this.shared !== s.shareProfile) {
-      this.turns = [];
-      this.shared = s.shareProfile;
-    }
-    const epoch = this.scopeEpoch;
     let links: string[];
     try {
-      links = pageLinks(q);
+      links = profileAction ? [] : pageLinks(q);
     } catch (e) {
       this.bubble(String(e));
       return;
@@ -1663,7 +1705,7 @@ class Chat extends Page {
     if (
       !links.length &&
       discoverOnce === undefined &&
-      !summarizePreferences &&
+      !profileAction &&
       s.scope.online &&
       !s.scope.internet && !s.scope.discover &&
       /查|找|搜|了解|介绍|总结/.test(q) &&
@@ -1675,7 +1717,7 @@ class Chat extends Page {
       const proceed = async (allow: boolean) => {
         if (epoch !== this.scopeEpoch) return;
         card.setText(allow ? "已允许本次自动查找" : "仅使用原检索范围");
-        await this.reply(q, [], false, allow);
+        await this.reply(q, [], undefined, allow);
       };
       button(card, "本次允许", () => proceed(true), true);
       button(card, "仅用原范围", () => proceed(false));
@@ -1727,17 +1769,20 @@ class Chat extends Page {
     try {
       const reply = await this.p.call("chat", {
         question: q,
-        ids: this.results,
-        previous: this.previous,
+        ids: profileAction ? [] : this.results,
+        previous: profileAction ? [] : this.previous,
         approvedPages,
         discoverOnce,
-        summarizePreferences,
-        guidance: this.guidance,
-        history: this.turns,
-        shareProfile: this.shared,
+        summarizePreferences: profileAction === "summary",
+        interview: profileAction === "edit",
+        history: profileAction === "summary"
+          ? this.turns.map(({ question }) => ({ question }))
+          : profileAction ? [] : this.turns,
+        shareProfile: !profileAction,
+        allowProfileChanges: s.allowProfileChanges,
       });
       if (epoch !== this.scopeEpoch) {
-        pending.setText("检索范围已变更，旧回复已丢弃。");
+        pending.setText("上下文已变更，旧回复已丢弃。");
         return;
       }
       if (reply.error) {
@@ -1774,7 +1819,7 @@ class Chat extends Page {
           });
       }
       const sources = reply.sources || [];
-      if (sources.length) {
+      if (!profileAction && sources.length) {
         this.previous = sources
           .map((source: any) => source.handle)
           .filter(Boolean)
@@ -1863,7 +1908,6 @@ class Chat extends Page {
           button(card, "取消", () => card.setText("已取消"));
         } else card.setText("该通知当前不可用，请重新检索。");
       }
-      this.guidance = false;
       if (!reply.proposal && !reply.todo && reply.answer && this.history) {
         if (
           /笔记|存到输出|写入输出/.test(q) &&
@@ -1873,20 +1917,22 @@ class Chat extends Page {
           this.offerNote(reply, q);
         else button(pending, "存为笔记", () => this.offerNote(reply, q));
       }
-      if (!summarizePreferences)
+      if (!profileAction && !reply.proposal && !reply.profileAction)
         this.turns = [
           ...this.turns,
           { question: q, answer: reply.answer.slice(0, 1800) },
         ].slice(-3);
-      if (reply.proposal) {
+      if (reply.proposal && s.allowProfileChanges) {
         const { labels, changes, revision } = reply.proposal;
         const preview = this.bubble("待确认 · 个人画像\n" + labels.join("\n"));
         const confirm = button(
           preview,
           "确认修改",
           async () => {
+            if (epoch !== this.scopeEpoch || !this.canEdit()) return;
             cancel.disabled = true;
             const saved = await this.p.call("profile", {
+              allowProfileChanges: true,
               change: changes,
               revision,
             });

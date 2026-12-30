@@ -1,6 +1,6 @@
 # Windows Codex 接管说明
 
-从本目录的 windows-native 分支继续，不需要重新克隆。基线为 e6ac268。目标是去掉 Windows 用户的 WSL 前置要求，维持原有 Python 业务流程、Obsidian UI 和存储格式。当前候选版本为 2.2.0，验收进度见 docs/testing-report.md。不要直接把现有发布包当作本分支测试。
+从本目录的 windows-native 分支继续，不需要重新克隆。基线为 e6ac268。目标是去掉 Windows 用户的 WSL 前置要求，维持原有 Python 业务流程、Obsidian UI 和存储格式。当前候选版本为 2.3.0，验收进度见 docs/testing-report.md。不要直接把现有发布包当作本分支测试。
 
 ## 当前目录
 
